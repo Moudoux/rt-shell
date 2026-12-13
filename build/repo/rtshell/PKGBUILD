@@ -7,7 +7,7 @@ pkgver=0.1.0
 pkgrel=10
 pkgdesc="Touch-first Wayland compositor and shell for the Surface RT (Tegra 3, grate)"
 arch=(armv7h)
-url="https://github.com/Moudoux/surface-rt-arch"
+url="https://github.com/Moudoux/rt-shell"
 license=(MIT)
 # Linked: libgbm (mesa-grate), libseat, libudev, libinput, libxkbcommon. dlopen()ed: libEGL/libGLESv2 (libglvnd),
 # libpam. Run: fc-match (fontconfig), the UI font "Adwaita Sans" (adwaita-fonts), the icon theme (breeze).

@@ -33,7 +33,7 @@ ls -l $R
 echo "== 2. $C"
 [ -e $C.pre-surface ] || cp -p $C $C.pre-surface
 if ! grep -q '^\[surface\]' $C; then
-  sed -i '/^\[core\]$/i # Surface RT patched packages (kwin, kirigami, mesa-grate, kernel, ...); first, so it shadows Arch/ALARM.\n# See build/repo/REBUILD.md in the surface-rt-arch repository.\n[surface]\nSigLevel = Optional TrustAll\nServer = file:///srv/surface-repo\n' $C
+  sed -i '/^\[core\]$/i # Surface RT patched packages (kwin, kirigami, mesa-grate, kernel, ...); first, so it shadows Arch/ALARM.\n# See build/repo/REBUILD.md in the rt-shell repository.\n[surface]\nSigLevel = Optional TrustAll\nServer = file:///srv/surface-repo\n' $C
 fi
 pacman-conf --repo-list
 

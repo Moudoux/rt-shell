@@ -24,7 +24,7 @@ Times are from the author's 24-thread PC. Anything built for armv7h runs under q
 ## 1. Sources
 
 ```sh
-git clone <this repository> rtshell && cd rtshell
+git clone https://github.com/Moudoux/rt-shell.git && cd rt-shell
 ./fetch-sources.sh            # ~1.5 GB; --kde adds what the optional Plasma packages need
 ```
 
