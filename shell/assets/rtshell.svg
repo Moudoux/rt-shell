@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>rtshell</title>
+  <!-- A scallop shell opening over the Home bar, where the swipe from the bottom edge starts.
+       Tile and palette are shared with annex. -->
+  <defs>
+    <linearGradient id="tile" x1="80" y1="16" x2="432" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b2360"/>
+      <stop offset="1" stop-color="#0b0d24"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="72" y1="180" x2="440" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5b3df5"/>
+      <stop offset=".5" stop-color="#b03df0"/>
+      <stop offset="1" stop-color="#ff5c9a"/>
+    </linearGradient>
+    <linearGradient id="band" x1="100" y1="0" x2="412" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset=".45" stop-color="#6d7bff"/>
+      <stop offset=".75" stop-color="#d873e0"/>
+      <stop offset="1" stop-color="#ffb35c"/>
+    </linearGradient>
+    <linearGradient id="heart" x1="160" y1="0" x2="352" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7cf5e6"/>
+      <stop offset=".45" stop-color="#a9c8ff"/>
+      <stop offset=".75" stop-color="#f3c4f5"/>
+      <stop offset="1" stop-color="#fff0c2"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="4"/>
+  <path d="M202 330H310L324 374a8 8 0 0 1-8 10H196a8 8 0 0 1-8-10Z" fill="#8d8ac4"/>
+  <path d="M256.0 380.0L69.3 308.3A41.9 41.9 0 0 1 88.8 236.1A44.3 44.3 0 0 1 140.4 176.2A45.7 45.7 0 0 1 214.7 142.4A46.2 46.2 0 0 1 297.3 142.4A45.7 45.7 0 0 1 371.6 176.2A44.3 44.3 0 0 1 423.2 236.1A41.9 41.9 0 0 1 442.7 308.3Z" fill="url(#rim)"/>
+  <path d="M256.0 380.0L117.8 327.0A31.0 31.0 0 0 1 132.3 273.5A32.8 32.8 0 0 1 170.4 229.2A33.8 33.8 0 0 1 225.5 204.2A34.2 34.2 0 0 1 286.5 204.2A33.8 33.8 0 0 1 341.6 229.2A32.8 32.8 0 0 1 379.7 273.5A31.0 31.0 0 0 1 394.2 327.0Z" fill="url(#band)"/>
+  <path d="M256.0 380.0L172.0 347.7A18.8 18.8 0 0 1 180.8 315.3A19.9 19.9 0 0 1 204.0 288.3A20.6 20.6 0 0 1 237.4 273.1A20.8 20.8 0 0 1 274.6 273.1A20.6 20.6 0 0 1 308.0 288.3A19.9 19.9 0 0 1 331.2 315.3A18.8 18.8 0 0 1 340.0 347.7Z" fill="url(#heart)"/>
+  <path d="M256.0 380.0L88.2 239.6L91.1 234.1ZM256.0 380.0L138.3 179.2L143.6 175.3ZM256.0 380.0L211.7 144.3L218.2 142.9ZM256.0 380.0L293.8 142.9L300.3 144.3ZM256.0 380.0L368.4 175.3L373.7 179.2ZM256.0 380.0L420.9 234.1L423.8 239.6Z" fill="#15123a" fill-opacity=".6"/>
+  <rect x="172" y="404" width="168" height="20" rx="10" fill="#fff"/>
+</svg>

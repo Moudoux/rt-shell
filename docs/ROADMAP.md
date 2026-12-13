@@ -20,20 +20,26 @@ jailbreak, Windows Boot Manager, then GRUB or the EFI stub).
 - Audio: listen test (speakers, headphones, switching), the UCM profile, and the intermittent
   `wm8962 ... ASoC error (-16)` at boot.
 - Microphone (WM8962 digital mic route, patches 0023/0024).
-- HDMI: hotplug, modes, KWin multi-output on grate, HDMI audio.
-- Battery drain measurement. The power I2C bus wakes ~92 times/s at idle; the source is unknown.
+- HDMI: hotplug, modes, a second output in rtshell, HDMI audio.
+- Wake over Wi-Fi: sleeps of hours, overnight drain (see [HARDWARE.md](HARDWARE.md#wake-over-wi-fi)). The power I2C bus wakes ~92 times/s at idle; the source is unknown.
 - Bluetooth sleep-configuration vendor commands (see [BLUETOOTH.md](BLUETOOTH.md)).
-- Front camera (series exists upstream; needs a debayer path), H.264 decode integration.
+- Front camera (series exists upstream; needs a debayer path), H.264 decode in a video player.
 - Text console (fbcon) ghosting.
 
 ## 3. GPU
 
 - Stencil (rotated clips), RGB `SRC_ALPHA_SATURATE`, real `fwidth`.
-- Rounded corners in KWin at a lower cost: apply the RoundedCorners trait only to the quads that need it.
 
-## 4. Upstreaming
+## 4. rtshell
+
+- A third style with floating windows, next to the Start screen and the iPad-like one.
+- Rotation while a video is on the overlay plane.
+
+## 5. Upstreaming
 
 - 0034 (sdhci-tegra UHS switch check) probably affects every Tegra SDHCI board that tries UHS. It is a
   candidate for mainline.
-- The grate Mesa work, the KWin graceful-degradation changes and the kernel grate fixes (0030, 0032) could go
-  to libre-tegra / KDE.
+- 0040 (gpio-tegra: an active level wake interrupt is unmasked on resume) and 0035 (ARM hw_breakpoint) are not specific
+  to this device either.
+- The grate Mesa work, the KWin graceful-degradation changes and the kernel grate fixes (0030, 0032, 0036) could go
+  to libre-tegra / KDE. The underlay order fix could go to Smithay.

@@ -1,4 +1,5 @@
-//! Scripted input for testing the shell UI without a finger (`RTSHELL_INPUT_SCRIPT=file`), nested or on
+//! Scripted input for testing the shell UI without a finger (`RTSHELL_INPUT_SCRIPT=file` at startup, or at
+//! runtime: write `$XDG_RUNTIME_DIR/rtshell-script` and send SIGUSR2), nested or on
 //! the device. Touches take the same path as libinput touches (slot 0: edge gestures, shell UI, apps); keys
 //! go to the overlay only.
 //!
@@ -221,6 +222,23 @@ fn parse(text: &str) -> Result<Vec<Step>, String> {
 /// Start replaying the script named by RTSHELL_INPUT_SCRIPT (if set), after `delay`.
 pub fn start(state: &mut State, delay: Duration) {
     let Some(path) = std::env::var_os("RTSHELL_INPUT_SCRIPT") else { return };
+    start_file(state, path.into(), delay);
+}
+
+/// SIGUSR2 with `$XDG_RUNTIME_DIR/rtshell-script` present: run that script now (renamed to
+/// `rtshell-script.run` first, so the next SIGUSR2 is a burst dump again). True if a script was found.
+pub fn start_runtime(state: &mut State) -> bool {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return false };
+    let path = std::path::Path::new(&dir).join("rtshell-script");
+    let run = path.with_extension("run");
+    if std::fs::rename(&path, &run).is_err() {
+        return false;
+    }
+    start_file(state, run, Duration::ZERO);
+    true
+}
+
+fn start_file(state: &mut State, path: std::path::PathBuf, delay: Duration) {
     let steps = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&t)) {
         Ok(s) => s,
         Err(err) => return warn!(path = ?path, %err, "input script not usable"),
@@ -259,6 +277,7 @@ pub fn start(state: &mut State, delay: Duration) {
                     state.queue_redraw();
                 }
                 Step::Key(sym, text) if state.locked() => {
+                    state.lock_reveal(false);
                     let ev = KeyEvent { sym, text, ctrl: false, alt: false };
                     if let Some(o) = state.overlay.as_mut() {
                         o.lock_key(&ev);

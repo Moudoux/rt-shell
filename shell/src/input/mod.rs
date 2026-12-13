@@ -104,7 +104,7 @@ impl State {
             return; // woke a blank screen: this touch is dropped until its finger lifts
         }
         self.kick_boost();
-        if self.locked() {
+        if self.locked() && self.lock_guest().is_none() {
             return self.lock_pointer(slot, Phase::Down, pos);
         }
         let now: Duration = self.clock.now().into();
@@ -124,7 +124,7 @@ impl State {
         if !self.idle_touch(slot, false) {
             return;
         }
-        if self.locked() {
+        if self.locked() && self.lock_guest().is_none() {
             return self.lock_pointer(slot, Phase::Motion, pos);
         }
         let now: Duration = self.clock.now().into();
@@ -139,7 +139,7 @@ impl State {
         if !self.idle_touch(slot, true) {
             return;
         }
-        if self.locked() {
+        if self.locked() && self.lock_guest().is_none() {
             return self.lock_pointer(slot, Phase::Up, Point::default());
         }
         let now: Duration = self.clock.now().into();
@@ -172,7 +172,7 @@ impl State {
 
     pub fn touch_cancel(&mut self) {
         self.idle_touch_cancel();
-        if self.locked() {
+        if self.locked() && self.lock_guest().is_none() {
             return self.lock_pointer(CANCEL_ALL, Phase::Cancel, Point::default());
         }
         self.handle_cancel();
@@ -330,6 +330,8 @@ impl State {
                 if let Some(action) = bindings::lookup(mods, &handle).filter(|a| matches!(a, Action::Volume(_) | Action::VtSwitch(_) | Action::Power)) {
                     return FilterResult::Intercept(Some(action));
                 }
+                // Over the lock's guest app every other key brings up the lock screen.
+                state.lock_reveal(is_super);
                 if !is_super {
                     let sym = handle.modified_sym();
                     let text = sym.key_char().filter(|c| !c.is_control()).map(String::from);
@@ -612,7 +614,11 @@ impl State {
             let pointer = self.pointer.clone();
             pointer.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
             pointer.frame(self);
-            self.lock_pointer(MOUSE, Phase::Motion, pos);
+            if self.lock_guest().is_some() {
+                self.queue_redraw();
+            } else {
+                self.lock_pointer(MOUSE, Phase::Motion, pos);
+            }
             return;
         }
         let to_ui = if self.handle_moved(MOUSE, crate::policy::HandlePhase::Motion, pos) || self.panel_input(MOUSE, Phase::Motion, pos) {
@@ -648,7 +654,8 @@ impl State {
         self.kick_boost();
         const BTN_LEFT: u32 = 0x110;
         if self.locked() {
-            if event.button_code() == BTN_LEFT {
+            // The lock's guest app gets no pointer.
+            if event.button_code() == BTN_LEFT && self.lock_guest().is_none() {
                 let phase = if event.state() == ButtonState::Pressed { Phase::Down } else { Phase::Up };
                 let pos = self.pointer.current_location();
                 self.lock_pointer(MOUSE, phase, pos);
@@ -736,7 +743,7 @@ impl State {
         let pos = self.pointer.current_location();
         let (dx, dy) = (amount(Axis::Horizontal) as f32, amount(Axis::Vertical) as f32);
         if self.locked() {
-            if let Some(o) = self.overlay.as_mut() {
+            if self.lock_guest().is_none() && let Some(o) = self.overlay.as_mut() {
                 o.lock_axis(dx, dy);
             }
             self.queue_redraw();

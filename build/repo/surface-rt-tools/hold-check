@@ -1,8 +1,9 @@
 #!/bin/sh
 # pacman PreTransaction hook (surface-rt-hold.hook), AbortOnFail. Targets arrive on stdin.
-# 1. Refuses to upgrade Qt / KDE Frameworks / Plasma to a version our patched packages in [surface] were
-#    not built for (kwin and kirigami use Qt private API; kwin/plasma-desktop must match the Plasma release).
-#    The allowed versions are in /srv/surface-repo/compat ("name=pkgver" lines, pkgrel ignored).
+# 1. Refuses to upgrade a package named in /srv/surface-repo/compat ("name=pkgver" lines, pkgrel ignored) to
+#    another version. Used for Qt / KF / Plasma while we shipped patched KWin/Kirigami (until 1-3); since 1-4
+#    compat lists nothing and the hook's targets are only mesa / linux-armv7. A package must also be a Target
+#    in surface-rt-hold.hook to be checked.
 # 2. Refuses transactions that would swap our mesa-grate / linux-surface-rt for repo mesa / linux-armv7.
 # Testing without root: SRT_COMPAT=<file> SRT_DBDIR=<dir with core.db ...> hold-check < targets
 compat=${SRT_COMPAT:-/srv/surface-repo/compat}

@@ -98,6 +98,10 @@ impl State {
         if self.overview_takes_touches() || self.overlay.as_ref().is_some_and(|o| o.panel_active()) {
             return Edges::default();
         }
+        // The lock's guest app: only the way out (to the lock screen).
+        if self.locked() {
+            return Edges { bottom: true, ..Edges::default() };
+        }
         // The right edge pulls the Control Center over anything that is not moving.
         let right = self.overlay.is_some() && self.switch.is_none();
         let app_shown = self.space.elements().next().is_some();
@@ -105,7 +109,15 @@ impl State {
         match self.switch.as_ref() {
             // On Home (no app shown) the bottom edge opens the Overview if any app runs; a swipe up anywhere
             // else on Home still opens All apps.
-            None => Edges { bottom: app_shown || apps >= 1, left: app_shown && apps >= 2, top: app_shown, right },
+            None => {
+                let edges = Edges { bottom: app_shown || apps >= 1, left: app_shown && apps >= 2, top: app_shown, right };
+                // An app that takes the other edges itself (config `input.edge_bottom_only`, e.g. annex): its
+                // edge touches go to it; a split pair with such an app counts as one.
+                let only = &self.config.input.edge_bottom_only;
+                let takes_edges =
+                    !only.is_empty() && self.space.elements().any(|w| window_app_id(w).is_some_and(|id| only.iter().any(|o| *o == id)));
+                if takes_edges { edges.bottom_only() } else { edges }
+            }
             // Catch an app growing back in; an app -> app switch is replaced.
             Some(s) if s.held => Edges::default(),
             Some(s) => Edges { bottom: s.backdrop == Backdrop::App || (s.style == Style::Tile && s.entering()), ..Edges::default() },
@@ -122,6 +134,11 @@ impl State {
 
     /// A locked edge touch: start the switch it drives. False if there is nothing to do.
     pub(super) fn gesture_begin(&mut self, t: Track) -> bool {
+        if self.locked() {
+            // Leaving the lock's guest app needs the unlock.
+            self.lock_reveal(true);
+            return false;
+        }
         let (_, h) = self.screen_size();
         let first = |v: &[(Window, Point<i32, Logical>)]| v.first().map(|(w, _)| w.clone());
         let run = match t.edge {

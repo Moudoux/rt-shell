@@ -1,13 +1,10 @@
-# Block Qt / KDE Frameworks / Plasma upgrades our [surface] packages are not built for, and swaps of
-# mesa-grate / linux-surface-rt for repo mesa / linux-armv7. See /usr/lib/surface-rt/hold-check.
+# Block swaps of mesa-grate / linux-surface-rt for repo mesa / linux-armv7, and (if /srv/surface-repo/compat
+# lists them) upgrades to other versions of the packages named there. See /usr/lib/surface-rt/hold-check.
+# Since 1-4 (Plasma removed, 2026-12-10) no Qt/KF/Plasma package is held: nothing of ours uses their private API.
 [Trigger]
 Operation = Install
 Operation = Upgrade
 Type = Package
-Target = qt6-base
-Target = qt6-declarative
-Target = kcoreaddons
-Target = plasma-workspace
 Target = mesa
 Target = mesa-libgl
 Target = linux-armv7

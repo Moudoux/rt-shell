@@ -1,9 +1,9 @@
 # Kernel for the Surface RT (libre-tegra + surface-rt-patches + build/kernel/00*.patch), packaged from an
 # already finished build in build/kernel/out (build/kernel/build.sh). Nothing is compiled here.
-# pkgrel = our kernel build number (build #6 -> 7.0.1-6). Build: build/repo/make-repo.sh
+# pkgrel = our kernel build number (build #12 -> 7.0.1-12). Build: build/repo/make-repo.sh
 pkgname=linux-surface-rt
 pkgver=7.0.1
-pkgrel=7
+pkgrel=12
 pkgdesc="Linux kernel for the Microsoft Surface RT (Tegra 3), APX/U-Boot boot"
 arch=(armv7h)
 url="https://github.com/Moudoux/surface-rt-arch"

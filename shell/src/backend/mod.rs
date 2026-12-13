@@ -3,6 +3,8 @@
 
 #[cfg(feature = "udev")]
 pub mod udev;
+#[cfg(feature = "udev")]
+mod yuv_fb;
 #[cfg(feature = "winit")]
 pub mod winit;
 

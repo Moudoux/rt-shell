@@ -6,9 +6,14 @@
 //! - No cursor plane: plane 87 shows nothing via Smithay, so the cursor is a GL element (render/cursor.rs).
 //! - Redraws happen only when something asked for one (`queue_redraw`); no timers while idle.
 //!
+//! - annex support (DESKTOP-SHELL.md): the panel runs a 60.00 Hz mode (`panel_mode`); the YUV overlay plane
+//!   sits below the primary (`underlay_zpos`), so YU12 video (render/scanout.rs, backend/yuv_fb.rs) is an
+//!   underlay with the UI composited above it.
+//!
 //! Debug switches (environment): `RTSHELL_DRM_DEVICE=/dev/dri/cardN`, `RTSHELL_NO_SCANOUT=1` (always
 //! composite), `RTSHELL_NO_OVERLAY=1` (primary plane only), `RTSHELL_DEBUG_FPS=1` (log frames/s and the CPU time
-//! of render_frame, which includes SHM uploads, every 2 s while frames are being drawn).
+//! of render_frame, which includes SHM uploads, every 2 s while frames are being drawn), `RTSHELL_NATIVE_MODE=1`
+//! (the panel's preferred mode, 61.83 Hz), `RTSHELL_NO_UNDERLAY=1` (plane zpos left as found: video above the UI).
 
 use std::{
     path::PathBuf,
@@ -43,7 +48,7 @@ use smithay::{
             EventLoop, RegistrationToken,
             timer::{TimeoutAction, Timer},
         },
-        drm::control::{ModeTypeFlags, connector, crtc},
+        drm::control::{Device as ControlDevice, Mode, ModeTypeFlags, connector, crtc, plane, property},
         input::{self as libinput, DeviceCapability, Libinput},
         rustix::fs::OFlags,
         wayland_protocols::wp::{
@@ -56,7 +61,7 @@ use smithay::{
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner, SimpleCrtcMapper};
 use tracing::{debug, error, info, warn};
 
-use super::Backend;
+use super::{Backend, yuv_fb};
 use crate::{
     render::{self, SurfaceDmabufFeedback},
     state::State,
@@ -65,10 +70,10 @@ use crate::{
 const COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
 
 type GbmDrmOutput =
-    DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, Option<OutputPresentationFeedback>, DrmDeviceFd>;
+    DrmOutput<GbmAllocator<DrmDeviceFd>, yuv_fb::Exporter, Option<OutputPresentationFeedback>, DrmDeviceFd>;
 type GbmDrmOutputManager = DrmOutputManager<
     GbmAllocator<DrmDeviceFd>,
-    GbmFramebufferExporter<DrmDeviceFd>,
+    yuv_fb::Exporter,
     Option<OutputPresentationFeedback>,
     DrmDeviceFd,
 >;
@@ -100,6 +105,14 @@ struct OutputSurface {
     off: bool,
     /// Turn it off at the next vblank (a page flip was pending when blanking was asked for).
     clear_at_vblank: bool,
+    /// YU12 formats the video plane takes (scanout tranche of every feedback); empty: no video plane.
+    video_formats: Vec<smithay::backend::allocator::Format>,
+    /// Last logged state of the scanout-only (video) elements: (count, on a plane).
+    video: Option<(usize, usize)>,
+    /// When the frame now waiting for its vblank was queued (flip latency for the panel frame stats).
+    queued_at: Option<Instant>,
+    /// The video elements' commits in the last render (frame stats: new video frames per render).
+    video_commits: Vec<(smithay::backend::renderer::element::Id, smithay::backend::renderer::utils::CommitCounter)>,
 }
 
 /// RTSHELL_DEBUG_FPS: counted in render(), logged from there (no timer, so idle stays idle).
@@ -110,6 +123,12 @@ struct FrameStats {
     total: Duration,
     max: Duration,
     last: Instant,
+    /// Video (scanout-only) frames: new commits seen in a render, of those in a queued frame, and the same
+    /// two counts for frames with the top layer (Control Center) shown.
+    video_new: u32,
+    video_queued: u32,
+    video_new_panel: u32,
+    video_queued_panel: u32,
 }
 
 impl FrameStats {
@@ -121,6 +140,10 @@ impl FrameStats {
             total: Duration::ZERO,
             max: Duration::ZERO,
             last: Instant::now(),
+            video_new: 0,
+            video_queued: 0,
+            video_new_panel: 0,
+            video_queued_panel: 0,
         }
     }
 
@@ -140,6 +163,14 @@ impl FrameStats {
                 empty = self.empty,
                 avg_ms = format!("{:.2}", self.total.as_secs_f64() * 1000.0 / n as f64),
                 max_ms = format!("{:.2}", self.max.as_secs_f64() * 1000.0),
+                video = format!("{}/{}", self.video_queued, self.video_new),
+                video_panel = format!("{}/{}", self.video_queued_panel, self.video_new_panel),
+                primary_renders = {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    use smithay::backend::drm::compositor::{PRIMARY_DAMAGE_PX, PRIMARY_RENDERS};
+                    let (r, px) = (PRIMARY_RENDERS.swap(0, Relaxed), PRIMARY_DAMAGE_PX.swap(0, Relaxed));
+                    format!("{r} ({} kpx/render)", px / 1000 / r.max(1))
+                },
                 "frame stats"
             );
             *self = FrameStats::new();
@@ -157,6 +188,9 @@ pub struct UdevData {
     /// Every input device, for settings changed at runtime (`reconfigure_input`).
     devices: Vec<libinput::Device>,
     frame_flags: FrameFlags,
+    /// Plane zpos values set for the video underlay, applied again when the session comes back (another
+    /// DRM master may have changed them meanwhile).
+    zpos: Vec<(plane::Handle, property::Handle, u64)>,
 }
 
 impl UdevData {
@@ -240,6 +274,8 @@ pub fn init(
     // exporter's. Our scanout feedback tranche names the primary node (card0) while rendering uses the
     // render node; both are the same Tegra device, so accept either.
     let exporter = GbmFramebufferExporter::new(gbm.clone(), smithay::backend::drm::exporter::gbm::NodeFilter::All);
+    // YU12 client buffers (annex's video) get their framebuffer without GBM (backend/yuv_fb.rs).
+    let exporter = yuv_fb::Exporter::new(exporter);
     // `None` for the cursor GBM device: no cursor plane (it shows nothing on tegra, see module docs).
     let drm = DrmOutputManager::new(drm, allocator, exporter, None, COLOR_FORMATS, render_formats);
 
@@ -262,6 +298,7 @@ pub fn init(
         keyboards: Vec::new(),
         devices: Vec::new(),
         frame_flags,
+        zpos: Vec::new(),
     };
 
     // --- the output
@@ -269,9 +306,28 @@ pub fn init(
     data.surface = Some(surface);
 
     // --- linux-dmabuf v4 with the render node as main device
-    let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), data.renderer.dmabuf_formats())
-        .build()
-        .map_err(|e| e.to_string())?;
+    // YU12 (annex's video) only in a scanout tranche: it cannot be rendered, only shown on the video plane.
+    let surface = data.surface.as_ref().expect("output set up");
+    let mut default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), data.renderer.dmabuf_formats());
+    if !surface.video_formats.is_empty() {
+        if let Some(dev) = surface.drm_output.with_compositor(|c| c.surface().device_fd().dev_id().ok()) {
+            default_feedback = default_feedback.add_preference_tranche(
+                dev,
+                zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout,
+                surface.video_formats.iter().copied(),
+                4u32..=6,
+            );
+        }
+        // Version 3 clients get only the `modifier` events, built from main-device sampling tranches:
+        // GStreamer's waylandsink binds v3, so without this it never sees YU12.
+        default_feedback = default_feedback.add_preference_tranche(
+            render_node.dev_id(),
+            zwp_linux_dmabuf_feedback_v1::TrancheFlags::Sampling,
+            surface.video_formats.iter().copied(),
+            3u32..=3,
+        );
+    }
+    let default_feedback = default_feedback.build().map_err(|e| e.to_string())?;
     let global = state
         .dmabuf_state
         .create_global_with_default_feedback::<State>(&state.display_handle, &default_feedback);
@@ -352,6 +408,7 @@ fn setup_output(state: &mut State, data: &mut UdevData, render_node: DrmNode) ->
         .or_else(|| connector.modes().first())
         .copied()
         .ok_or("connector has no modes")?;
+    let mode = panel_mode(mode);
     let wl_mode = WlMode::from(mode);
     let (phys_w, phys_h) = connector.size().unwrap_or((0, 0));
     let output = Output::new(
@@ -375,8 +432,32 @@ fn setup_output(state: &mut State, data: &mut UdevData, render_node: DrmNode) ->
     state.space.map_output(&output, (0, 0));
     info!(%name, ?crtc, size = ?wl_mode.size, refresh_mhz = wl_mode.refresh, "output");
 
+    // Smithay reads the planes' zpos here, once: set the video underlay first.
+    let planes = device.planes(&crtc).map_err(|e| e.to_string())?;
+    let video_plane = planes
+        .overlay
+        .iter()
+        .find(|p| p.formats.iter().any(|f| f.code == Fourcc::Yuv420))
+        .map(|p| p.handle);
+    if std::env::var_os("RTSHELL_NO_UNDERLAY").is_some() {
+        info!("video underlay off (RTSHELL_NO_UNDERLAY): plane zpos left as found");
+    } else if let (Some(video), Some(primary)) = (video_plane, planes.primary.first().map(|p| p.handle)) {
+        data.zpos = underlay_zpos(device, video, primary);
+        apply_zpos(device, &data.zpos);
+    }
     let mut planes = device.planes(&crtc).map_err(|e| e.to_string())?;
     planes.cursor.clear();
+    for p in planes.primary.iter().chain(&planes.overlay) {
+        let kind = if planes.primary.iter().any(|q| q.handle == p.handle) { "primary" } else { "overlay" };
+        info!(plane = ?p.handle, kind, zpos = ?p.zpos, "plane");
+    }
+    let video_formats: Vec<smithay::backend::allocator::Format> = planes
+        .overlay
+        .iter()
+        .filter(|p| Some(p.handle) == video_plane)
+        .flat_map(|p| p.formats.iter().copied())
+        .filter(|f| f.code == Fourcc::Yuv420 && f.modifier == smithay::backend::allocator::Modifier::Linear)
+        .collect();
     if std::env::var_os("RTSHELL_NO_OVERLAY").is_some() {
         info!("overlay planes disabled (RTSHELL_NO_OVERLAY)");
         planes.overlay.clear();
@@ -397,7 +478,8 @@ fn setup_output(state: &mut State, data: &mut UdevData, render_node: DrmNode) ->
         .map_err(|e| format!("cannot initialise the output: {e}"))?;
     info!(format = ?drm_output.format(), "swapchain");
 
-    let dmabuf_feedback = surface_dmabuf_feedback(&data.renderer, render_node, &drm_output);
+    let video_formats = if planes_overlay_off() { Vec::new() } else { video_formats };
+    let dmabuf_feedback = surface_dmabuf_feedback(&data.renderer, render_node, &drm_output, &video_formats);
     let frame_duration = Duration::from_secs_f64(1000.0 / wl_mode.refresh.max(1) as f64);
 
     Ok(OutputSurface {
@@ -410,7 +492,79 @@ fn setup_output(state: &mut State, data: &mut UdevData, render_node: DrmNode) ->
         stats: std::env::var_os("RTSHELL_DEBUG_FPS").is_some().then(FrameStats::new),
         off: false,
         clear_at_vblank: false,
+        video_formats,
+        video: None,
+        queued_at: None,
+        video_commits: Vec::new(),
     })
+}
+
+fn planes_overlay_off() -> bool {
+    std::env::var_os("RTSHELL_NO_OVERLAY").is_some()
+}
+
+/// The Surface RT panel's preferred mode (1366x768, 71980 kHz, htotal 1542, vtotal 778) really runs at
+/// 61.83 Hz: the display clock is pll_p 408 MHz divided in half steps, 408 / 5.5 = 74.18 MHz. Same clock with
+/// more blanking (syncs unchanged): htotal 1567, vtotal 789 = 60.00003 Hz (59.9905 Hz measured, annex
+/// docs/next-session.md M0.3). The clock must stay below 74.1818 MHz or the divider rounds to 5.0 (81.6 MHz).
+/// `RTSHELL_NATIVE_MODE=1` keeps the preferred mode.
+fn panel_mode(mode: Mode) -> Mode {
+    let mut m: drm_ffi::drm_mode_modeinfo = mode.into();
+    let panel = (m.hdisplay, m.vdisplay, m.clock, m.htotal, m.vtotal) == (1366, 768, 71980, 1542, 778);
+    if !panel {
+        return mode;
+    }
+    if std::env::var_os("RTSHELL_NATIVE_MODE").is_some() {
+        info!("panel mode: preferred (RTSHELL_NATIVE_MODE), 61.83 Hz in practice");
+        return mode;
+    }
+    m.htotal = 1567;
+    m.vtotal = 789;
+    m.clock = 74181;
+    m.vrefresh = 60;
+    m.type_ = (m.type_ & !drm_ffi::DRM_MODE_TYPE_PREFERRED) | drm_ffi::DRM_MODE_TYPE_USERDEF;
+    info!(htotal = m.htotal, vtotal = m.vtotal, clock_khz = m.clock, "panel mode: 60 Hz (more blanking, same pixel clock)");
+    Mode::from(m)
+}
+
+/// zpos values that put `video` (the overlay plane with YU12) below `primary`: video 0, primary 1; other
+/// planes (the cursor plane, 2) keep theirs. Smithay then treats the video plane as an underlay (only
+/// opaque elements, a hole punched into the ARGB primary), and Tegra30 blends the primary's per-pixel
+/// alpha over it (annex M0.3). Empty if a plane has no settable zpos.
+fn underlay_zpos(device: &DrmDevice, video: plane::Handle, primary: plane::Handle) -> Vec<(plane::Handle, property::Handle, u64)> {
+    let zpos_prop = |p: plane::Handle| -> Option<(property::Handle, u64, u64)> {
+        let props = device.get_properties(p).ok()?;
+        let (ids, _) = props.as_props_and_values();
+        ids.iter().find_map(|&id| {
+            let info = device.get_property(id).ok()?;
+            if info.name().to_str() != Ok("zpos") || !info.mutable() {
+                return None;
+            }
+            match info.value_type() {
+                property::ValueType::UnsignedRange(lo, hi) => Some((id, lo, hi)),
+                property::ValueType::SignedRange(lo, hi) => Some((id, lo as u64, hi as u64)),
+                _ => None,
+            }
+        })
+    };
+    let (Some((vp, vlo, _)), Some((pp, _, phi))) = (zpos_prop(video), zpos_prop(primary)) else {
+        warn!(?video, ?primary, "no settable zpos: video plane stays above the primary");
+        return Vec::new();
+    };
+    if vlo > 0 || phi < 1 {
+        warn!(?video, ?primary, "zpos range too small: video plane stays above the primary");
+        return Vec::new();
+    }
+    vec![(primary, pp, 1), (video, vp, 0)]
+}
+
+fn apply_zpos(device: &impl ControlDevice, zpos: &[(plane::Handle, property::Handle, u64)]) {
+    for &(plane, prop, value) in zpos {
+        match device.set_property(plane, prop, value) {
+            Ok(()) => info!(?plane, zpos = value, "plane zpos (video underlay)"),
+            Err(err) => warn!(?plane, zpos = value, %err, "cannot set plane zpos"),
+        }
+    }
 }
 
 /// Scanout tranche: formats the primary/overlay planes can show and we can also render from, so there is
@@ -419,6 +573,7 @@ fn surface_dmabuf_feedback(
     renderer: &GlesRenderer,
     render_node: DrmNode,
     drm_output: &GbmDrmOutput,
+    video_formats: &[smithay::backend::allocator::Format],
 ) -> Option<SurfaceDmabufFeedback> {
     let render_formats = renderer.dmabuf_formats();
     let (planes, plane_formats) = drm_output.with_compositor(|c| {
@@ -433,13 +588,22 @@ fn surface_dmabuf_feedback(
         .intersection(&render_formats)
         .copied()
         .collect::<FormatSet>();
-    let builder = DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats.clone());
-    let render = builder.clone().build().ok()?;
     let scanout_dev = drm_output.with_compositor(|c| c.surface().device_fd().dev_id().ok())?;
-    let scanout = builder
-        .add_preference_tranche(scanout_dev, zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout, scanout_formats, 4u32..=6)
-        .build()
-        .ok()?;
+    // YU12 (annex's video): not renderable, so in its own scanout tranche in both feedbacks, or a client
+    // would never be offered it before it is on a plane.
+    let builder = DmabufFeedbackBuilder::new(render_node.dev_id(), render_formats.clone());
+    let video = |b: DmabufFeedbackBuilder| {
+        b.add_preference_tranche(scanout_dev, zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout, video_formats.iter().copied(), 4u32..=6)
+    };
+    let render = video(builder.clone()).build().ok()?;
+    let scanout = video(builder.add_preference_tranche(
+        scanout_dev,
+        zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout,
+        scanout_formats,
+        4u32..=6,
+    ))
+    .build()
+    .ok()?;
     Some(SurfaceDmabufFeedback { render, scanout })
 }
 
@@ -517,6 +681,7 @@ fn on_session_event(state: &mut State, event: SessionEvent) {
             if let Err(err) = d.drm.lock().activate(false) {
                 error!(?err, "cannot re-activate DRM");
             }
+            apply_zpos(d.drm.device(), &d.zpos);
             if let Some(s) = d.surface.as_mut() {
                 s.drm_output.reset_buffers();
                 s.redraw = RedrawState::Idle;
@@ -552,6 +717,7 @@ fn is_inactive_error(err: &DrmError) -> bool {
 
 fn render(state: &mut State) {
     let decorations = state.decoration_elements();
+    let guest = state.lock_frame_guest();
     let Backend::Udev(d) = &mut state.backend else { return };
     let Some(s) = d.surface.as_mut() else { return };
     if !matches!(s.redraw, RedrawState::Queued) {
@@ -570,8 +736,12 @@ fn render(state: &mut State) {
     let locked = state.lock.locked;
     let (ui, panel) = render::prepare_ui(&mut state.switch, &mut state.overview, &mut state.overlay, &mut d.renderer, size, present_at, locked);
     let panel_shown = !panel.is_empty();
-    let lock_drawn = locked && panel_shown;
+    let lock_drawn = locked && (panel_shown || guest.is_some());
     let ui_done = started.elapsed();
+    // The top layer's content changed this frame (animation or drag), as opposed to a redraw only for
+    // client commits under it (panel frame stats).
+    let panel_commits: Vec<_> = panel.iter().map(|e| (smithay::backend::renderer::element::Element::id(e).clone(), smithay::backend::renderer::element::Element::current_commit(e))).collect();
+    let ui_animating = state.panel_frames.as_ref().is_none_or(|pf| pf.last_commits != panel_commits);
     state.last_present = present_at;
     let elements = render::output_elements(
         &mut d.renderer,
@@ -585,12 +755,13 @@ fn render(state: &mut State) {
         state.overview.as_ref(),
         decorations,
         locked,
+        guest.as_ref(),
     );
     // Smithay puts the bottom element on the primary plane only if it is opaque and covers the output, or
     // if the clear colour is black (the CRTC background). Chromium's ABGR8888 buffers are not reported
     // opaque, so clear with black whenever a window covers the output: the theme colour would be hidden
     // behind it anyway, and this is what enables direct scanout of a fullscreen client.
-    let covered = !locked && state
+    let covered = (!locked || guest.is_some()) && state
         .space
         .output_geometry(&output)
         .is_some_and(|geo| state.space.elements_for_output(&output).any(|w| {
@@ -598,7 +769,34 @@ fn render(state: &mut State) {
         }));
     let clear = if covered { [0.0, 0.0, 0.0, 1.0] } else { state.theme.colors.background.premultiplied() };
     let n_elements = elements.len();
+    let video_ids: Vec<smithay::backend::renderer::element::Id> = elements
+        .iter()
+        .filter_map(|e| match e {
+            render::OutputElement::Video(v) => Some(smithay::backend::renderer::element::Element::id(v).clone()),
+            _ => None,
+        })
+        .collect();
+    let video_commits: Vec<_> = elements
+        .iter()
+        .filter_map(|e| match e {
+            render::OutputElement::Video(v) => {
+                use smithay::backend::renderer::element::Element;
+                Some((v.id().clone(), v.current_commit()))
+            }
+            _ => None,
+        })
+        .collect();
+    let video_new = video_commits.iter().filter(|c| !s.video_commits.contains(c)).count() as u32;
+    s.video_commits = video_commits;
+    let elements_done = started.elapsed();
     let result = s.drm_output.render_frame(&mut d.renderer, &elements, clear, d.frame_flags);
+    let render_done = started.elapsed();
+    if panel_shown && s.stats.is_some() && gpu_timing() {
+        // Debug only: wait for the GPU here so its time shows up (otherwise the kernel waits on the implicit
+        // fence before the flip and late GPU work only shows as a slipped flip).
+        let _ = d.renderer.with_context(|gl| unsafe { gl.Finish() });
+    }
+    let gpu_done = started.elapsed();
 
     let (is_empty, states) = match result {
         Ok(r) => {
@@ -606,6 +804,20 @@ fn render(state: &mut State) {
             if s.scanout != Some(scanout) {
                 info!(direct_scanout = scanout, overlays = r.overlay_elements.len(), "primary plane");
                 s.scanout = Some(scanout);
+            }
+            // The video (scanout-only) elements: logged when their count or plane use changes.
+            let on_plane = video_ids
+                .iter()
+                .filter(|id| {
+                    r.states.element_render_state((*id).clone()).is_some_and(|st| {
+                        matches!(st.presentation_state, smithay::backend::renderer::element::RenderElementPresentationState::ZeroCopy)
+                    })
+                })
+                .count();
+            let video = (!video_ids.is_empty()).then_some((video_ids.len(), on_plane));
+            if s.video != video {
+                info!(elements = video_ids.len(), on_plane, "video");
+                s.video = video;
             }
             (r.is_empty, r.states)
         }
@@ -621,7 +833,10 @@ fn render(state: &mut State) {
     if !is_empty {
         let feedback = render::take_presentation_feedback(&state.space, &output, &states);
         match s.drm_output.queue_frame(Some(feedback)) {
-            Ok(()) => queued = true,
+            Ok(()) => {
+                queued = true;
+                s.queued_at = Some(Instant::now());
+            }
             Err(err) => {
                 let inactive = matches!(&err, smithay::backend::drm::compositor::FrameError::DrmError(e) if is_inactive_error(e));
                 if inactive {
@@ -654,22 +869,72 @@ fn render(state: &mut State) {
         let took = started.elapsed();
         let pf = state.panel_frames.get_or_insert_default();
         let now = Instant::now();
-        if let Some(gap) = pf.last.map(|l| now - l).filter(|g| *g < Duration::from_millis(100)) {
+        let gap = pf.last.map(|l| now - l).filter(|g| *g < Duration::from_millis(100));
+        if let Some(gap) = gap {
             pf.max_gap = pf.max_gap.max(gap);
             if gap > s.frame_duration * 3 / 2 {
                 pf.late += 1;
             }
+        }
+        if ui_animating {
+            pf.anim_frames += 1;
+            if let Some(gap) = gap.filter(|_| pf.last_anim) {
+                pf.anim_max_gap = pf.anim_max_gap.max(gap);
+                if gap > s.frame_duration * 3 / 2 {
+                    pf.anim_late += 1;
+                }
+            }
+        }
+        pf.last_anim = ui_animating;
+        pf.last_commits = panel_commits;
+        let phases = [ui_done, elements_done - ui_done, render_done - elements_done, gpu_done - render_done, took - gpu_done];
+        for (i, p) in phases.iter().enumerate() {
+            pf.sum[i] += *p;
+            pf.max[i] = pf.max[i].max(*p);
         }
         pf.last = Some(now);
         pf.frames += 1;
         pf.max_render = pf.max_render.max(took);
         if s.stats.is_some() && took > slow_frame() {
             let ms = |d: Duration| format!("{:.1}", d.as_secs_f32() * 1000.0);
-            info!(frame = pf.frames, ui_ms = ms(ui_done), total_ms = ms(took), elements = n_elements, "slow top layer frame");
+            info!(
+                frame = pf.frames,
+                ui_ms = ms(ui_done),
+                elements_ms = ms(phases[1]),
+                render_ms = ms(phases[2]),
+                gpu_ms = ms(phases[3]),
+                queue_ms = ms(phases[4]),
+                total_ms = ms(took),
+                elements = n_elements,
+                animating = ui_animating,
+                "slow top layer frame"
+            );
         }
     } else if let Some(pf) = state.panel_frames.take() {
         let ms = |d: Duration| format!("{:.1}", d.as_secs_f32() * 1000.0);
-        info!(frames = pf.frames, late = pf.late, max_gap_ms = ms(pf.max_gap), max_render_ms = ms(pf.max_render), "top layer frames");
+        let n = pf.frames.max(1);
+        let avg = |i: usize| format!("{:.2}/{:.1}", pf.sum[i].as_secs_f64() * 1000.0 / n as f64, pf.max[i].as_secs_f64() * 1000.0);
+        info!(
+            frames = pf.frames,
+            late = pf.late,
+            max_gap_ms = ms(pf.max_gap),
+            max_render_ms = ms(pf.max_render),
+            anim_frames = pf.anim_frames,
+            anim_late = pf.anim_late,
+            anim_max_gap_ms = ms(pf.anim_max_gap),
+            "top layer frames"
+        );
+        info!(
+            ui = avg(0),
+            elements = avg(1),
+            render = avg(2),
+            gpu = avg(3),
+            queue = avg(4),
+            flips = pf.flips,
+            slow_flips = pf.slow_flips,
+            max_flip_ms = ms(pf.max_flip),
+            "top layer frame phases (avg/max ms)"
+        );
     }
     if let Some(stats) = s.stats.as_mut() {
         if stats.last.elapsed() > Duration::from_millis(500) {
@@ -677,6 +942,16 @@ fn render(state: &mut State) {
             *stats = FrameStats::new();
         }
         stats.last = Instant::now();
+        stats.video_new += video_new;
+        if panel_shown {
+            stats.video_new_panel += video_new;
+        }
+        if queued {
+            stats.video_queued += video_new;
+            if panel_shown {
+                stats.video_queued_panel += video_new;
+            }
+        }
         stats.record(started.elapsed(), queued);
     }
     if lock_drawn {
@@ -698,7 +973,7 @@ fn render(state: &mut State) {
     let feedback = s.dmabuf_feedback.clone();
 
     render::update_primary_scanout_output(&state.space, &output, &state.cursor, &states);
-    if !locked {
+    if !locked || guest.is_some() {
         // Apps hidden by the lock draw nothing until it is gone.
         render::send_frame_callbacks(&state.space, &output, &state.cursor, state.clock.now(), state.switch.as_ref());
     }
@@ -785,6 +1060,14 @@ fn on_vblank(state: &mut State, crtc: crtc::Handle, meta: &mut Option<DrmEventMe
     };
     let seq = meta.as_ref().map(|m| m.sequence).unwrap_or(0);
     state.frame_clock.vblank(time.into());
+    if let (Some(at), Some(pf)) = (s.queued_at.take(), state.panel_frames.as_mut()) {
+        let flip = at.elapsed();
+        pf.flips += 1;
+        pf.max_flip = pf.max_flip.max(flip);
+        if flip > s.frame_duration {
+            pf.slow_flips += 1;
+        }
+    }
     match s.drm_output.frame_submitted() {
         Ok(Some(Some(mut feedback))) => {
             feedback.presented(time, Refresh::fixed(s.frame_duration), seq as u64, flags);
@@ -814,6 +1097,16 @@ fn on_vblank(state: &mut State, crtc: crtc::Handle, meta: &mut Option<DrmEventMe
 
 /// Frames slower than this (CPU time in `render`) are logged during switches and the Overview with
 /// `RTSHELL_DEBUG_FPS=1` (default 14 ms; `RTSHELL_SLOW_MS=0` logs every frame).
+/// GPU timing (debug, RTSHELL_DEBUG_FPS only): while `$XDG_RUNTIME_DIR/rtshell-gpu-timing` exists, glFinish after
+/// composing a Control Center frame, so the panel's frame stats show the GPU time (`gpu`). Removes the overlap
+/// of CPU and GPU work; for measurements only. Checked per panel frame (one stat), so it toggles at runtime.
+fn gpu_timing() -> bool {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::Path::new(&d).join("rtshell-gpu-timing")))
+        .as_ref()
+        .is_some_and(|p| p.exists())
+}
+
 fn slow_frame() -> Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_millis(*MS.get_or_init(|| std::env::var("RTSHELL_SLOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(14)))

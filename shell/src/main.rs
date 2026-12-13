@@ -248,7 +248,8 @@ fn run_loop(mut event_loop: EventLoop<'static, State>, mut state: State, args: &
     // created afterwards, and a thread that still has them unblocked gets the default action (death).
     // SIGUSR1: debug screenshot of the output (render/screenshot.rs), e.g. `pkill -USR1 -x rtshell`.
     use calloop::signals::Signal;
-    // SIGUSR2: burst dump of the next RTSHELL_BURST (default 12) dmabuf commits (state.rs start_burst).
+    // SIGUSR2: run $XDG_RUNTIME_DIR/rtshell-script if present (input/script.rs), else burst dump of the
+    // next RTSHELL_BURST (default 12) dmabuf commits (state.rs start_burst).
     let signals = calloop::signals::Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGUSR1, Signal::SIGUSR2])
         .map_err(|e| e.to_string())?;
     event_loop
@@ -259,6 +260,10 @@ fn run_loop(mut event_loop: EventLoop<'static, State>, mut state: State, args: &
                 return;
             }
             if event.signal() == Signal::SIGUSR2 {
+                // A script dropped at $XDG_RUNTIME_DIR/rtshell-script runs instead (input/script.rs).
+                if input::script::start_runtime(state) {
+                    return;
+                }
                 let n = std::env::var("RTSHELL_BURST").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
                 state.start_burst(n);
                 return;

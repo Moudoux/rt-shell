@@ -16,6 +16,11 @@
 /build/repo/.cache/
 /build/repo/*/src/
 /build/repo/*/pkg/
+/build/repo/annex/annex/
+/build/shell/cache/
+/build/shell/sysroot/
+/build/chromium/cache/
+/shell/target/
 /build/fusee/venv/
 /build/fusee/payloads/
 /build/fusee/u-boot-dtb-tegra.bin

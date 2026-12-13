@@ -1,6 +1,6 @@
 # Install guide
 
-From a clean checkout to Plasma on the Surface RT. Everything on the PC runs as your normal user in Docker.
+From a clean checkout to rtshell on the Surface RT. Everything on the PC runs as your normal user in Docker.
 Only a few clearly marked steps need root (udev rule, writing the SD card, and steps on the tablet itself).
 
 Times are from the author's 24-thread PC. Anything built for armv7h runs under qemu-user emulation and is slow.
@@ -13,7 +13,8 @@ Times are from the author's 24-thread PC. Anything built for armv7h runs under q
   (-71/-32), and a plain Nedis USB 2.0 cable on an AMD xHCI port worked.
 - A **microSD card**, 16 GB or larger (the image is 8 GiB and grows to fill the card on first boot).
 - An **x86_64 Linux PC** with:
-  - Docker, usable without sudo (your user in the `docker` group);
+  - Docker, usable without sudo (your user in the `docker` group, or rootless Docker: see the kernel section of
+    [REBUILD.md](../build/repo/REBUILD.md) for the extra options);
   - qemu-user binfmt for ARM (Arch: `pacman -S qemu-user-static qemu-user-static-binfmt`);
   - git, python3 (with venv), curl, lsusb;
   - for `build/repo/` (local pacman repo, update checks): `makepkg`, `repo-add`, `vercmp`, `bsdtar`, which
@@ -23,8 +24,8 @@ Times are from the author's 24-thread PC. Anything built for armv7h runs under q
 ## 1. Sources
 
 ```sh
-git clone <this repository> surface-rt && cd surface-rt
-./fetch-sources.sh            # ~1.5 GB; add --dev for kwin/kirigami trees (patch development only)
+git clone <this repository> rtshell && cd rtshell
+./fetch-sources.sh            # ~1.5 GB; --kde adds what the optional Plasma packages need
 ```
 
 This clones each upstream tree at the commit the published builds used and applies the patches. See the
@@ -39,13 +40,13 @@ docker build -t srt-cross build/docker
 ## 3. Kernel
 
 ```sh
-docker run --rm -e SRT_KBUILD=6 -v $PWD:/work srt-cross build/kernel/build.sh
+docker run --rm -e SRT_KBUILD=12 -v $PWD:/work srt-cross build/kernel/build.sh
 ```
 
-Output: `build/kernel/out/` (zImage, DTBs, `staging/lib/modules/7.0.1-surface-rt-6`). The config is
+Output: `build/kernel/out/` (zImage, DTBs, `staging/lib/modules/7.0.1-surface-rt-12`). The config is
 `grate_defconfig` + the tree's `kernel/configs/pmos.config` + `build/kernel/archlinux-surface-rt.config`.
 `SRT_KBUILD=<n>` gives each build its own release string and modules directory. Keep it equal to `pkgrel` in
-`build/repo/linux-surface-rt/PKGBUILD` (6 at the time of writing). Add `config` as the last argument to
+`build/repo/linux-surface-rt/PKGBUILD` (12 at the time of writing). Add `config` as the last argument to
 regenerate `.config`.
 
 ## 4. U-Boot and the APX boot tools
@@ -119,35 +120,30 @@ Optional: set your timezone, locale and keyboard (`timedatectl set-timezone ...`
 From here on the guide assumes SSH works. Set `SURFACE=alarm@<tablet-ip>` on the PC: the helper scripts read
 it, and the default is `alarm@surface-rt`.
 
-## 7. mesa-grate and the KDE packages (PC)
+## 7. mesa-grate (PC)
 
 ```sh
 build/mesa/build.sh        # ~15 min -> build/mesa/pkg/mesa-grate-26.2.3-34-armv7h.pkg.tar.xz
-build/kde/build.sh purpose kirigami kwin plasma-nm plasma-desktop spectacle plasma-welcome \
-                   plasma-mobile discover plasma-browser-integration flatpak-kcm
+mkdir -p build/repo/surface && ln -f build/mesa/pkg/mesa-grate-*.pkg.tar.* build/repo/surface/   # step 8 links against it
 ```
 
-The KDE builds run each Arch PKGBUILD (pinned in `sources/arch-pkgbuilds/`) in an armv7h container. Our
-per-package changes are applied from `build/kde/fixups/<name>.sh`. Logs go to `build/kde/logs/<name>.log`.
-kwin takes about 55 min, plasma-desktop about 28 min, the rest 8-33 min each. `build/kde/ccache` speeds up
-rebuilds.
+## 8. rtshell (PC)
 
-Why these packages:
-
-- **kwin** gets a GLES 2.0/grate patch.
-- **kirigami** gets a cheaper icon shader.
-- **plasma-desktop** drops a popup workaround that cost 0.5 s of CPU per launcher open.
-- **plasma-nm, purpose, spectacle, plasma-welcome, plasma-mobile, discover, plasma-browser-integration and
-  flatpak-kcm** are stale (5.27) or missing in Arch Linux ARM armv7h.
-- **Never install `plasma-meta` from the repo**: it is 5.27.
-
-## 8. Local [surface] repo on the tablet
+This is a normal cross build with clang, without emulation. On Arch: `pacman -S clang lld llvm rustup`, then
+`rustup default stable && rustup target add armv7-unknown-linux-gnueabihf`.
 
 ```sh
-build/repo/make-repo.sh    # PC: packages linux-surface-rt + surface-rt-tools, stages build/repo/surface/
+build/shell/mksysroot.py              # downloads Arch Linux ARM packages -> build/shell/sysroot/
+build/shell/build.sh shell --release  # -> shell/target/armv7-unknown-linux-gnueabihf/release/rtshell
+```
+
+## 9. Local [surface] repo on the tablet
+
+```sh
+build/repo/make-repo.sh    # PC: packages linux-surface-rt, surface-rt-tools and rtshell, stages build/repo/surface/
 ssh $SURFACE 'mkdir -p /tmp/pkgs/srt'
 tar cf - -C build/repo surface setup-surface-repo.sh | ssh $SURFACE 'tar xf - -C /tmp/pkgs/srt'
-scp build/kde/deploy/install-plasma.sh build/perf/surface-rt-cpufreq.conf $SURFACE:/tmp/pkgs/
+scp build/perf/surface-rt-cpufreq.conf build/shell/surface-rt-boost.conf $SURFACE:/tmp/pkgs/
 ```
 
 On the tablet (**root**):
@@ -160,51 +156,50 @@ sudo pacman -S mesa-grate                      # replaces stock mesa (answer y t
 `[surface]` sits above `[core]`, so our builds shadow Arch Linux ARM's packages of the same name.
 `surface-rt-tools` adds pacman hooks:
 
-- They refuse Qt/KDE Frameworks/Plasma upgrades that our packages weren't built for.
 - They refuse swaps back to stock mesa or linux-armv7, and removal of the kernel package.
 - They warn about missing libraries after upgrades.
+- They can hold packages at a version (`build/repo/compat`, empty unless you build the Plasma packages).
 
 Before every `pacman -Syu`, run `build/repo/check-updates.sh` on the PC. Details:
 [build/repo/REBUILD.md](../build/repo/REBUILD.md).
 
 Check the GPU: `eglinfo -B` (mesa-utils) should report vendor "Grate", renderer "Tegra" and OpenGL ES 2.0.
 
-## 9. Plasma
-
-On the tablet:
+## 10. rtshell on the tablet
 
 ```sh
-sudo bash /tmp/pkgs/install-plasma.sh   # repo packages + ours from [surface] (~370 packages, ~330 MB)
+sudo pacman -S rtshell greetd upower iio-sensor-proxy xorg-xwayland
+sudo install -m644 /tmp/pkgs/surface-rt-cpufreq.conf /tmp/pkgs/surface-rt-boost.conf /etc/tmpfiles.d/
 ```
 
-Settings that matter on this hardware:
+The two tmpfiles make the CPU react sooner and let rtshell raise the CPU and memory clocks while you touch the screen.
 
-- **Text shaders:** `QSG_DISTANCEFIELD_ANTIALIASING=gray` is set system-wide by surface-rt-tools
-  (`/usr/lib/environment.d/50-surface-rt.conf`). Qt's subpixel text shaders are too long for the GPU.
-- **SDDM:** Wayland greeter on our KWin with the plasma-keyboard on-screen keyboard
-  (`/etc/sddm.conf.d/10-surface-rt.conf`, also from surface-rt-tools). Enable it with
-  `sudo systemctl enable --now sddm`.
-- **On-screen keyboard in the session:** in `~/.config/kwinrc` add
-  ```ini
-  [Wayland]
-  InputMethod=/usr/share/applications/org.kde.plasma.keyboard.desktop
-  ```
-- **Rounded corners off** (KWin's rounded-corner shader is costly on this GPU): in `~/.config/breezerc` add
-  ```ini
-  [Common]
-  RoundedCorners=false
-  ```
-- **CPU frequency response:** `sudo install -m644 /tmp/pkgs/surface-rt-cpufreq.conf /etc/tmpfiles.d/`. With it,
-  ondemand reacts at 25 % load, so window moves stay near 60 FPS.
-- Make sure `alarm` is in the `video` and `render` groups (`install-plasma.sh` checks this).
+Try it from a text console (Ctrl+Alt+F2, logged in as `alarm`): `rtshell-session`. Then make it the login screen:
 
-The first session can also be started by hand from a text console (Ctrl+Alt+F2) with
-`build/kde/deploy/start-plasma-test.sh`. It logs to `~/plasma-<n>.log`. Run it with `NO_GL_OVERRIDE=1`,
-because our KWin no longer needs the GL extension override.
+```sh
+sudo cp -n /etc/greetd/config.toml /etc/greetd/config.toml.orig
+sudo cp /usr/share/rtshell/greetd/config.toml /etc/greetd/config.toml
+sudo systemctl enable greetd      # `disable` goes back to the text login
+```
 
-## 10. Optional
+- Your settings go to `~/.config/rtshell/config.toml`; `/usr/share/rtshell/config.toml.example` lists every key. The
+  Settings app (Super+I) changes the common ones.
+- The login screen reads `/etc/rtshell/config.toml`. `sudo sh build/shell/rtshell-login-wallpaper.sh` (copy it to the
+  tablet) lets it show your lock-screen wallpaper.
+- `QSG_DISTANCEFIELD_ANTIALIASING=gray` is set system-wide by surface-rt-tools: Qt's subpixel text shaders are too long
+  for the GPU.
+
+## 11. Optional
 
 - **Bluetooth:** [BLUETOOTH.md](BLUETOOTH.md).
+- **Chromium on the GPU:** `build/chromium/get-chromium.sh` installs Debian's armhf Chromium in
+  `~/.local/opt/chromium` on the tablet. Copy `chromium-wrapper.sh` to `~/.local/bin/chromium` (executable) and
+  `chromium.desktop` to `~/.local/share/applications/`. See [GPU.md](GPU.md#browsers).
 - **Firefox:** works in software WebRender. `build/apps/firefox-user.js` (copied to your profile as `user.js`)
   cuts processes, animations and telemetry.
-- **Kernel updates, Arch moving to a new Qt/Plasma, rollback:** [build/repo/REBUILD.md](../build/repo/REBUILD.md).
+- **Wake over Wi-Fi:** [HARDWARE.md](HARDWARE.md#wake-over-wi-fi).
+- **annex, the Surface as a wireless monitor for a PC:** `ANNEX=1 build/repo/make-repo.sh`, then
+  `build/repo/install-annex.sh` on the tablet (REBUILD.md). The PC side is in
+  [Moudoux/annex](https://github.com/Moudoux/annex).
+- **KDE Plasma instead of rtshell:** [PLASMA.md](PLASMA.md), no longer maintained.
+- **Kernel updates, rollback:** [build/repo/REBUILD.md](../build/repo/REBUILD.md).

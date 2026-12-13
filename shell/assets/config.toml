@@ -40,6 +40,9 @@ resize_apps = true       # apps shrink to stay above it (fullscreen apps are ove
 # checked by PAM.
 entry = "password"       # "password" (text box) or "pin" (digit pad; only for a numeric password)
 pam_service = "login"    # /etc/pam.d/<name>
+# Apps (app_id) that stay on screen when the session locks by itself (sleep, lid, idle) with them in front; leaving
+# them needs the unlock. annex is the PC's monitor: the PC has its own lock. Super+L always shows the lock screen.
+show_apps = ["annex"]
 
 [greeter]
 # `rtshell --greeter`, the login screen under greetd (reads /etc/rtshell/config.toml, not this user file).
@@ -66,6 +69,9 @@ pointer_accel = 0.0      # -1.0 .. 1.0
 # gesture after edge_lock px of inward travel (before that, taps at the edge still reach the app).
 edge_zone = 16.0
 edge_lock = 10.0
+# Apps (app_id) that get top, left and right edge touches while shown; only the bottom edge (Home, Overview)
+# stays the shell's. annex (the PC's third monitor) needs them for the PC's title bars and scrollbars.
+edge_bottom_only = ["annex"]
 
 [apps]
 xwayland = true          # X11 apps through Xwayland (started 2 s after login; /usr/bin/Xwayland)

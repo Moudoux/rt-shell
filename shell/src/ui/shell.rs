@@ -206,6 +206,8 @@ struct LockLayer {
     shown: bool,
     warm: bool,
     size: Option<(i32, i32)>,
+    /// An app is shown over the lock (the core's word, every frame): not drawn.
+    behind: bool,
 }
 
 /// Where the on-screen keyboard's keys go.
@@ -504,6 +506,7 @@ impl<S: Scene> ShellUi<S> {
             shown: false,
             warm: false,
             size: None,
+            behind: false,
         });
         self
     }
@@ -820,7 +823,7 @@ impl<S: Scene> ShellUi<S> {
     /// The lock screen's element for this frame (None while unlocked).
     fn lock_element(&mut self, renderer: &mut GlesRenderer, size: Size<i32, Physical>, present_at: Duration) -> Option<UiElement> {
         let l = self.lock.as_mut()?;
-        if !l.scene.active() {
+        if !l.scene.active() || l.behind {
             l.shown = false;
             l.animating = false;
             l.last_t = None;
@@ -1166,7 +1169,7 @@ impl<S: Scene> Overlay for ShellUi<S> {
             || self.panel.as_ref().is_some_and(|p| p.animating && p.cc.active())
             || self.settings.as_ref().is_some_and(|l| l.animating && l.s.active())
             || self.osk.as_ref().is_some_and(|o| o.animating && o.kb.active())
-            || self.lock.as_ref().is_some_and(|l| l.animating && l.scene.active())
+            || self.lock.as_ref().is_some_and(|l| l.animating && l.scene.active() && !l.behind)
     }
 
     fn size_hint(&mut self, w: i32, h: i32) {
@@ -1179,7 +1182,8 @@ impl<S: Scene> Overlay for ShellUi<S> {
         let home = self.scene.next_wakeup().filter(|_| self.scene.visible());
         let panel = self.panel.as_ref().and_then(|p| p.cc.next_wakeup());
         let osk = self.osk.as_ref().and_then(|o| o.kb.next_wakeup());
-        let lock = self.lock.as_ref().and_then(|l| l.scene.next_wakeup());
+        // Behind an app it is not updated: its timers would fire over and over.
+        let lock = self.lock.as_ref().filter(|l| !l.behind).and_then(|l| l.scene.next_wakeup());
         let warm = self.warm_at.filter(|_| !self.warmed);
         [home, panel, osk, lock, warm].into_iter().flatten().min()
     }
@@ -1473,6 +1477,21 @@ impl<S: Scene> Overlay for ShellUi<S> {
         l.full = true;
         self.sync_lock();
         ok
+    }
+
+    fn lock_behind(&mut self, behind: bool) {
+        if let Some(l) = self.lock.as_mut() {
+            l.behind = behind;
+        }
+    }
+
+    fn lock_reveal(&mut self) {
+        if let Some(l) = self.lock.as_mut().filter(|l| l.scene.locked()) {
+            l.behind = false;
+            l.animating = true;
+            l.scene.reveal();
+        }
+        self.sync_osk();
     }
 
     fn lock_input(&mut self, ev: PointerEvent) {

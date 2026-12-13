@@ -5,17 +5,17 @@
 #     branch "surface-rt" (they have no From: header, so git am cannot be used);
 #   - this project's own patches are applied on top and left uncommitted (git diff shows them).
 # Re-running skips trees that already exist. No root needed. Shallow fetches: about 1.5 GB in total.
-# Usage: ./fetch-sources.sh [--no-kde] [--dev]
-#   --no-kde  skip the Arch KDE PKGBUILD repos (only needed to build the KDE packages)
-#   --dev     also fetch kwin and kirigami source trees with our patches applied (for patch development;
-#             the package builds don't need them, they download release tarballs)
+# Usage: ./fetch-sources.sh [--kde] [--kde-dev]
+#   --kde      also fetch the Arch PKGBUILD repos for the optional KDE Plasma packages (rtshell doesn't need them)
+#   --kde-dev  also fetch kwin and kirigami source trees with our patches applied (for patch development;
+#              the package builds don't need them, they download release tarballs)
 set -euo pipefail
 cd "$(dirname "$0")"
 top=$PWD
 S=$top/sources
 mkdir -p "$S"
-kde=1 dev=0
-for a in "$@"; do case $a in --no-kde) kde=0 ;; --dev) dev=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
+kde=0 dev=0
+for a in "$@"; do case $a in --kde) kde=1 ;; --kde-dev) dev=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
 GIT_ID=(-c user.name="fetch-sources" -c user.email="fetch-sources@localhost")
 
 # fetch <dir> <url> <ref> <sha>: shallow checkout of <sha> (tag or branch <ref> as fallback), verified
@@ -57,7 +57,7 @@ if fetch surface-rt-patches https://github.com/ThatzOkay/surface-rt-patches main
 fi
 P=$S/surface-rt-patches/patches
 
-# Kernel: libre-tegra v7.0.1-stable + surface-rt-patches 0001, 0002, 0023-0029 + ours 0030-0035
+# Kernel: libre-tegra v7.0.1-stable + surface-rt-patches 0001, 0002, 0023-0029 + ours 0030-0040
 if fetch libre-tegra_linux https://codeberg.org/libre-tegra/linux refs/tags/v7.0.1-stable \
      bfffc6d6656e87f3de3aa4c09d852849081ef088; then
   series libre-tegra_linux "$P"/0001-*.patch "$P"/0002-*.patch "$P"/002[3-9]-*.patch
@@ -90,23 +90,24 @@ if fetch smithay https://github.com/Smithay/smithay.git master \
   ours smithay "$top"/build/shell/smithay-surface-rt.patch
 fi
 
-# Arch packaging repos for the KDE packages we rebuild (build/kde/build.sh <name>)
+# Arch packaging repos for the optional KDE packages (build/kde/build.sh <name>). The fixups match these versions, but
+# 6.8.4 was never built here: Plasma was dropped for rtshell. Last built and run: Plasma 6.8.2 / KF 6.31.
 if [ $kde = 1 ]; then
   mkdir -p "$S/arch-pkgbuilds"
   while read -r n tag sha; do
     fetch "arch-pkgbuilds/$n" "https://gitlab.archlinux.org/archlinux/packaging/packages/$n.git" "refs/tags/$tag" "$sha" || true
   done <<'EOT'
-discover 6.8.2-1 3efa2661dbcf7c3bcbf520c68546f53fd611dbc2
-flatpak-kcm 6.8.2-1 e5d6ce867d6ad4f4005fe7cd021927c5aade732d
-kirigami 6.31.0-1 700616543207c5773fa4665d5ddca2177c5f9a64
-kwin 6.8.2-2 71fe8c5a51b18d504790f85a6547302b9071359e
-plasma-browser-integration 6.8.2-1 05e00e2e2c8661bd64eb8bb72fea2f98fc308b83
-plasma-desktop 6.8.2-1 1e6f666d3b9975f7309b2904140bd2c12e8d5dfa
-plasma-mobile 6.8.2-1 9ddad656cd8caba312a85a44d5f7f95eb64fac67
-plasma-nm 6.8.2-1 9e6c285427903c4c938426f3765dd68b62025b58
-plasma-welcome 6.8.2-1 cfa81adcc3e901982c6cd8cbff02ffb8bceb4464
-purpose 6.31.0-1 6543c21a9a5c53c3bffe9ece9a99897aa091b5ba
-spectacle 1-6.8.2-1 13f14c4ccf2ddb27182f643f674760cd70fd3f65
+discover 6.8.4-1 22d9cc14256cf15b72c4eaadc1549f59d7730811
+flatpak-kcm 6.8.4-1 f1a2ccc6f4491153dca7cca8cbdac94590259d6a
+kirigami 6.32.0-1 636092cb7007b78324fd26650fc44e3ca3824b08
+kwin 6.8.4-1 646c11b0a65124eee9067616d4a2f4556f7020de
+plasma-browser-integration 6.8.4-1 f9bcd8f401b39a1cb7e0ec5a4bf70ef30a4e5965
+plasma-desktop 6.8.4-1 11299727a806295cb556747bfd3e5276103deaec
+plasma-mobile 6.8.4-1 42503a4ef4ccfb2c3268d786e9df5351b461555a
+plasma-nm 6.8.4-1 da7060e0ade5859ec46cd8ecbf91feadd17b527c
+plasma-welcome 6.8.4-1 3b92784219fe024111e8c403714da846ae53ed27
+purpose 6.32.0-1 30195a6fd6e4e7d5998bef1179cd8a6184fcbf6f
+spectacle 1-6.8.4-1 5fda2b5e16135b3c1ff86980c0f7bdc06e18184c
 EOT
 fi
 

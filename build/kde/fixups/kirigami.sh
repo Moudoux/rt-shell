@@ -1,11 +1,8 @@
 # Kirigami on grate: plain icon shader variant for icons at rest (no pow per
 # pixel); local patch from sources/kirigami (git diff, uncommitted).
+# (6.31.0 needed a sha256 override for a re-rolled tarball; 6.32.0 matches Arch's checksum, so it is gone.)
 cp /pkg/fixups/kirigami-icon-plain.patch .
-# The tarball download.kde.org serves (2026-11-07) has sha256 811a8a15... instead of
-# Arch's pinned f21df727...: checked good signature (Nicolas Fella, 90A968AC..., in
-# validpgpkeys, made 2026-10-08) and contents identical to KDE git tag v6.31.0.
 sed -i -e "s/^pkgrel=\([0-9]*\)$/pkgrel=\1.${SRT_REL:-1}/" \
-       -e 's/f21df727b0244925ea48df108de4d3d82f0a49f565b6e2a69e1b0ad01882fd15/811a8a150e636216269c0346e62470997fa282113a39e32b2d332bd5969926f0/' \
        -e "s|^source=(\(.*\))$|source=(\1\n        kirigami-icon-plain.patch)|" PKGBUILD
 python3 -I - <<'PY'
 import re

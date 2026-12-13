@@ -794,7 +794,7 @@ impl Springboard {
             self.tree.add(row, Node::new().align(Align::Start, Align::Center).paint(text(&format!("{p}%"), t.status_size, t.status_weight, fg)));
             let (w, h) = (g * 2.2, g);
             let body = self.tree.add(row, Node::new().size(Size::Fixed(w), Size::Fixed(h)).align(Align::Start, Align::Center).paint(Paint::Rect { color: dim, radius: h * 0.3 }));
-            let level = if status == "Charging" { t.status_battery_charging.premultiplied() } else { fg };
+            let level = if matches!(status.as_str(), "Charging" | "Plugged in" | "Full") { t.status_battery_charging.premultiplied() } else { fg };
             let lw = ((w - 3.0) * (*p as f32 / 100.0)).max(1.0);
             self.tree.add(body, Node::new().size(Size::Fixed(lw), Size::Fixed(h - 3.0)).offset(1.5, 1.5).paint(Paint::Rect { color: level, radius: h * 0.2 }));
             self.tree.add(row, Node::new().size(Size::Fixed(1.5), Size::Fixed(h * 0.4)).align(Align::Start, Align::Center).offset(-4.5, 0.0).paint(Paint::Rect { color: dim, radius: 0.0 }));
@@ -882,7 +882,7 @@ impl Springboard {
         let bar_h = 6.0;
         self.tree.add(card, Node::new().align(Align::Start, Align::End).offset(0.0, -(bar_h + 8.0)).paint(text(words, t.widget_body_size, 400, t.widget_dim.premultiplied())));
         let track = self.tree.add(card, Node::new().size(Size::Fixed(inner.0), Size::Fixed(bar_h)).align(Align::Start, Align::End).paint(Paint::Rect { color: t.widget_track.premultiplied(), radius: bar_h * 0.5 }));
-        let fill = if pct <= 20 && status != "Charging" { t.widget_accent } else { t.widget_good };
+        let fill = if pct <= 20 && !matches!(status.as_str(), "Charging" | "Plugged in") { t.widget_accent } else { t.widget_good };
         let fw = (inner.0 * pct as f32 / 100.0).max(bar_h);
         self.tree.add(track, Node::new().size(Size::Fixed(fw), Size::Fixed(bar_h)).paint(Paint::Rect { color: fill.premultiplied(), radius: bar_h * 0.5 }));
     }

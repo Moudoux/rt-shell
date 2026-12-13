@@ -26,6 +26,6 @@ pacman -S --noconfirm --needed --asdeps $deps
 [ -d keys/pgp ] && runuser -u alarm -- gpg -q --import keys/pgp/*.asc || true
 grep -n '^arch=' PKGBUILD
 # ccache: same /tmp/b path every run, so hashes match without CCACHE_BASEDIR. Stats at the end of the log.
-runuser -u alarm -- env MAKEFLAGS=-j24 CMAKE_BUILD_PARALLEL_LEVEL=24 PKGDEST=/pkg/pkg SRCDEST=/srcdest \
+runuser -u alarm -- env MAKEFLAGS="-j$(nproc)" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" PKGDEST=/pkg/pkg SRCDEST=/srcdest \
   CCACHE_DIR=/ccache CCACHE_MAXSIZE=20G makepkg -f --noconfirm --nocheck
 runuser -u alarm -- env CCACHE_DIR=/ccache ccache -s || true

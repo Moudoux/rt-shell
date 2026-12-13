@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 surface-rt-arch contributors
+Copyright (c) 2026 rtshell contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -27,9 +27,9 @@ The MIT license above covers the scripts, configuration files and
 documentation written for this project. It does not cover:
 
 - Patches to other projects (build/kernel/*.patch, build/mesa/*.patch,
-  build/kde/fixups/*.patch, build/bluetooth/*.patch). Each patch is a
+  build/kde/fixups/*.patch, build/bluetooth/*.patch, build/shell/*.patch). Each patch is a
   modification of, and is licensed under the same terms as, the project it
-  applies to: Linux (GPL-2.0-only), Mesa (MIT), KWin / Kirigami /
+  applies to: Linux (GPL-2.0-only), Mesa (MIT), Smithay (MIT), KWin / Kirigami /
   plasma-desktop (GPL / LGPL as stated in those projects), surface-rt-patches
   (as stated in that repository).
 - build/gltest/captured/ and build/gltest/kwin/: shader sources captured at run

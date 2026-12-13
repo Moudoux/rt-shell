@@ -1,7 +1,4 @@
-# Versions (pkgver, pkgrel ignored) our [surface] packages are built against. The surface-rt-hold pacman
-# hook refuses upgrades to any other version. Bump only after rebuilding (REBUILD.md); ship with
-# surface-repo-add <this file> <packages>.
-qt6-base=6.12.0
-qt6-declarative=6.12.0
-kcoreaddons=6.31.0
-plasma-workspace=6.8.2
+# Versions (pkgver, pkgrel ignored) the surface-rt-hold pacman hook holds packages at: "name=pkgver" lines.
+# Empty since 2026-12-10: Plasma/KWin/our patched Kirigami were removed from the Surface, nothing in [surface]
+# uses Qt/KF/Plasma private API any more, so Arch's Qt/KF updates go through. (The hook still refuses repo
+# mesa / linux-armv7 replacing mesa-grate / linux-surface-rt.) Ship with surface-repo-add <this file> <packages>.

@@ -98,6 +98,8 @@ pub enum Request {
     Reserve(i32),
     /// Lock the session now (the Control Center's Lock button, logind's Lock signal, before sleep).
     Lock(LockReason),
+    /// The lock screen's curtain dropped (no input, pulled down, sleep): the lock's guest app may show again.
+    LockRested,
     /// The lock screen was unlocked (a correct password, or logind's Unlock signal).
     Unlock,
     /// End rtshell (exit 0): the greeter after greetd accepted the session start.
@@ -268,6 +270,10 @@ pub trait Overlay {
     fn lock(&mut self, _reason: LockReason) -> bool {
         false
     }
+    /// An app is shown over the lock (the lock's guest, lock.rs): draw no lock scene. Called for every frame.
+    fn lock_behind(&mut self, _behind: bool) {}
+    /// The user wants to leave that app: come up ready for the password.
+    fn lock_reveal(&mut self) {}
     /// A touch or click while locked.
     fn lock_input(&mut self, _ev: PointerEvent) {}
     /// A key press while locked.

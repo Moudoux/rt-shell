@@ -1,0 +1,42 @@
+# annex: the Surface app of annex (github.com/Moudoux/annex, crates/annex):
+# this Surface as a wireless monitor for the PC, which runs annexd. Cross-built here from a pinned, pushed commit
+# with build/shell/armv7-cc (clang + lld + sysroot/), as annex's `just surface` does. pkgver = Cargo's version; pkgrel = our build number: bump it
+# with each new _commit. Build: build/repo/make-repo.sh; install: build/repo/install-annex.sh (REBUILD.md).
+pkgname=annex
+pkgver=0.1.0
+pkgrel=4
+_commit=b6d3d5e7557595bcdb4ec501b8c6133893924f37
+pkgdesc="Use the Surface RT as a wireless monitor for a PC running annexd"
+arch=(armv7h)
+url="https://github.com/Moudoux/annex"
+# annex is MIT; its status-screen font bitmaps are baked from Noto Sans Light (OFL 1.1, no reserved font name).
+license=(MIT OFL-1.1-no-RFN)
+# Linked: libc, libgcc only. Run: rtshell (YU12 dmabufs on plane 76, the edge mask), the kernel's tegra_vde.
+depends=(glibc gcc-libs rtshell linux-surface-rt)
+source=("annex::git+https://github.com/Moudoux/annex.git#commit=$_commit")
+sha256sums=('SKIP')
+options=(!strip !debug !lto)
+
+_cc=$(realpath "$startdir/../../shell/armv7-cc")
+_target=armv7-unknown-linux-gnueabihf
+
+build() {
+  cd annex
+  # makepkg's CFLAGS/LDFLAGS/RUSTFLAGS are for x86_64, not for this cross build. The toolchain is the repo's
+  # rust-toolchain.toml.
+  unset CFLAGS CXXFLAGS LDFLAGS
+  export RUSTFLAGS="-C target-cpu=cortex-a9"
+  export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=$_cc
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --locked --release -p annex --target $_target
+}
+
+package() {
+  # Debug info is most of the file: strip a copy (unstripped in src/target for addr2line/gdb until the next build).
+  install -d "$pkgdir/usr/bin"
+  llvm-strip -o "$pkgdir/usr/bin/annex" "$srcdir/target/$_target/release/annex"
+  chmod 755 "$pkgdir/usr/bin/annex"
+  install -Dm644 annex/crates/annex/annex.desktop "$pkgdir/usr/share/applications/annex.desktop"
+  install -Dm644 annex/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 annex/crates/annex/fonts/OFL.txt "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+}

@@ -26,6 +26,6 @@ docker run --rm --platform linux/arm/v7 -u root \
     set -e; cd /tmp/b
     deps=$(runuser -u alarm -- makepkg --printsrcinfo | sed -n "s/^\s*\(make\)\?depends = //p" | sed "s/[<>=].*//" | sort -u)
     pacman -S --noconfirm --needed --asdeps $deps >/dev/null
-    runuser -u alarm -- env MAKEFLAGS=-j24 CMAKE_BUILD_PARALLEL_LEVEL=24 PKGDEST=/pkg/pkg makepkg -ef --noconfirm --nocheck' \
+    runuser -u alarm -- env MAKEFLAGS=-j$(nproc) CMAKE_BUILD_PARALLEL_LEVEL=$(nproc) PKGDEST=/pkg/pkg makepkg -ef --noconfirm --nocheck' \
   > logs/kwin-incremental.log 2>&1 && echo "   ok ($(date +%T))" || { echo "   FAILED, see logs/kwin-incremental.log"; tail -20 logs/kwin-incremental.log; exit 1; }
 ls -la pkg/kwin-*

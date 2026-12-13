@@ -293,7 +293,7 @@ pub(super) fn upower_battery(s: &Services) -> Option<(u32, String)> {
         Charge::Charging => "Charging",
         Charge::Discharging => "Discharging",
         Charge::Full => "Full",
-        Charge::Pending => "Not charging",
+        Charge::Pending => "Plugged in",
         Charge::Empty => "Empty",
         Charge::Unknown => "",
     };
@@ -860,7 +860,11 @@ impl Home {
             None => battery(),
         };
         self.last_battery = bat.clone();
-        let bat_text = bat.as_ref().map(|(p, s)| if s == "Charging" { format!("{p} % charging") } else { format!("{p} %") });
+        let bat_text = bat.as_ref().map(|(p, s)| match s.as_str() {
+            "Charging" => format!("{p} % charging"),
+            "Plugged in" | "Full" => format!("{p} % plugged in"),
+            _ => format!("{p} %"),
+        });
         self.tree.set_text(self.n.time, &hm);
         self.tree.set_text(self.n.date, &date);
         self.tree.set_text(self.n.battery, bat_text.as_deref().map(|b| format!("Battery {b}")).as_deref().unwrap_or(""));

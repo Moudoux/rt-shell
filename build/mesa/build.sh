@@ -10,5 +10,5 @@ docker run --rm --platform linux/arm/v7 \
   -v "$(cd ../.. && pwd)/sources/libre-tegra_mesa":/src/mesa:ro \
   -v "$PWD/work":/tmp/b \
   -v "$PWD":/pkg srt-mesa-build \
-  bash -c 'cp /pkg/PKGBUILD /tmp/b/ && cd /tmp/b && MAKEFLAGS=-j24 PKGDEST=/pkg/pkg makepkg -f --nocheck --skipinteg'
+  bash -c 'cp /pkg/PKGBUILD /tmp/b/ && cd /tmp/b && MAKEFLAGS=-j$(nproc) PKGDEST=/pkg/pkg makepkg -f --nocheck --skipinteg'
 ls -la pkg

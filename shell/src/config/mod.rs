@@ -58,6 +58,8 @@ pub struct Lock {
     pub entry: String,
     /// PAM service (a file in /etc/pam.d).
     pub pam_service: String,
+    /// App ids shown over the lock screen if they were in front when the session locked by itself.
+    pub show_apps: Vec<String>,
 }
 
 /// Greeter mode (`rtshell --greeter` under greetd): who is preselected and what session starts.
@@ -100,6 +102,8 @@ pub struct Input {
     /// Touchscreen edge gestures: zone width and the inward travel that starts a gesture (px).
     pub edge_zone: f32,
     pub edge_lock: f32,
+    /// App ids that get the top, left and right edges while shown (only the bottom edge stays the shell's).
+    pub edge_bottom_only: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

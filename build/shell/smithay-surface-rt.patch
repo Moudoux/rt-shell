@@ -30,6 +30,87 @@ index 5783566..b2efb31 100644
              color_formats.iter().copied(),
              render_formats,
          );
+diff --git a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+index 3f471cf..76dbeec 100644
+--- a/src/backend/drm/compositor/mod.rs
++++ b/src/backend/drm/compositor/mod.rs
+@@ -989,6 +989,11 @@ enum PreparedFrameKind {
+     Partial,
+ }
+ 
++/// surface-rt: primary plane renders that had damage, and their damaged pixels (debug counters).
++pub static PRIMARY_RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++/// surface-rt: see [`PRIMARY_RENDERS`].
++pub static PRIMARY_DAMAGE_PX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
+ struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
+     frame: CompositorFrameState<A, F>,
+     kind: PreparedFrameKind,
+@@ -2204,7 +2209,15 @@ where
+             // commit -> unlikely but possible
+             // So we use an Id per plane for as long as we have the same element
+             // on that plane.
+-            let overlay_plane_elements = overlay_plane_elements.iter().filter_map(|(p, element)| {
++            //
++            // surface-rt: overlay planes are above the primary, so their elements come first (front to
++            // back). An underlay's hole punch must sit at its element's place in the stack instead: placed
++            // first, its opaque transparent clear culled and erased every primary element above the
++            // underlay (rtshell's Control Center over annex's video was never shown).
++            let z_index = |id: &Id| output_elements.iter().position(|(e, ..)| e.id() == id).unwrap_or(usize::MAX);
++            let mut above_primary = Vec::new();
++            let mut in_stack = Vec::with_capacity(primary_plane_elements.len() + overlay_plane_elements.len());
++            for (p, element) in overlay_plane_elements.iter() {
+                 let id = self
+                     .overlay_plane_element_ids
+                     .plane_id_for_element_id(p, element.id());
+@@ -2223,19 +2236,22 @@ where
+                     .unwrap_or_default();
+                 let is_underlay = plane_z_pos < self.surface.plane_info().zpos.unwrap_or_default();
+                 if is_underlay {
+-                    Some(HolepunchRenderElement::from_render_element(id, element, output_scale).into())
+-                } else {
+-                    OverlayPlaneElement::from_render_element(id, *element, output_scale)
+-                        .map(DrmRenderElements::from)
++                    in_stack.push((
++                        z_index(element.id()),
++                        HolepunchRenderElement::from_render_element(id, *element, output_scale).into(),
++                    ));
++                } else if let Some(e) = OverlayPlaneElement::from_render_element(id, *element, output_scale) {
++                    above_primary.push(DrmRenderElements::from(e));
+                 }
+-            });
++            }
++            for e in primary_plane_elements.into_iter() {
++                in_stack.push((z_index(e.id()), DrmRenderElements::Other(e)));
++            }
++            in_stack.sort_by_key(|(z, _)| *z);
+             // Then render all remaining elements assigned to the primary plane
+-            let elements = overlay_plane_elements
+-                .chain(
+-                    primary_plane_elements
+-                        .into_iter()
+-                        .map(|e| DrmRenderElements::Other(e)),
+-                )
++            let elements = above_primary
++                .into_iter()
++                .chain(in_stack.into_iter().map(|(_, e)| e))
+                 .collect::<Vec<_>>();
+ 
+             let mut framebuffer = renderer
+@@ -2291,6 +2307,13 @@ where
+                     if !had_direct_scan_out {
+                         if let Some(render_damage) = render_output_result.damage {
+                             trace!("rendering damage: {:?}", render_damage);
++                            // surface-rt: debug counters for rtshell's frame stats (annex: Control Center
++                            // over the video).
++                            PRIMARY_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                            PRIMARY_DAMAGE_PX.fetch_add(
++                                render_damage.iter().map(|d| (d.size.w * d.size.h).max(0) as u64).sum(),
++                                std::sync::atomic::Ordering::Relaxed,
++                            );
+ 
+                             self.primary_plane_damage_bag.add(render_damage.iter().map(|d| {
+                                 d.to_logical(1).to_buffer(
 diff --git a/src/backend/drm/gbm.rs b/src/backend/drm/gbm.rs
 index ef4d8c7..67e1011 100644
 --- a/src/backend/drm/gbm.rs

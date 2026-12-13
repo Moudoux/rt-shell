@@ -1,0 +1,718 @@
+Subject: [PATCH] surface-rt: wake on the SDIO interrupt (DAT1), record the progress of a sleep
+
+The Wi-Fi firmware never raises its wake GPIO (PU5), so let it signal with the SDIO interrupt (host sleep GPIO 0xff).
+
+- sdhci-tegra: optional interrupt "wakeup". While the controller is suspended (clock stopped) DAT1 is a GPIO
+  interrupt, level low, wake enabled. Armed only if the function driver asked for MMC_PM_WAKE_SDIO_IRQ, so a sleep
+  without WoWLAN arms nothing. An error costs the wake, not the sleep.
+- mmc core: finish a queued SDIO interrupt before such a suspend, and forget MMC_PM_WAKE_SDIO_IRQ between suspends.
+- mwifiex: ask for MMC_PM_WAKE_SDIO_IRQ when WoWLAN is set and there is no wake GPIO; handle event 0x4f (wake filter
+  matched) and end the suspend if it comes before the sleep is complete.
+- DTS: sdmmc3 gets the "wakeup" interrupt (GPIO B6), wakeup-source and a pull-up on DAT1; wifi@1 loses its interrupt and
+  marvell,wakeup-pin.
+- tps65910: sleep trace. The stage and device of a sleep go to the TPS65911 backup registers, which survive the 10 s power
+  button hold; the next boot logs "sleep trace: ... DID NOT FINISH". Decode with build/wowlan/sleep-trace.py.
+  sleep_trace.enabled=0 turns it off. Not used if the registers hold something else.
+Applies on top of 0038.
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
+index e471418dd..bbece659d 100644
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
+@@ -126,6 +126,13 @@ wifi-power {
+ 				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+ 			};
+ 
++			/* Wakes the system as a GPIO, so it must not float */
++			wifi-sdio-dat1 {
++				nvidia,pins = "sdmmc3_dat1_pb6";
++				nvidia,pull = <TEGRA_PIN_PULL_UP>;
++				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
++			};
++
+ 			wifi-interrupt {
+ 				nvidia,pins = "pu5";
+ 				nvidia,pull = <TEGRA_PIN_PULL_DOWN>;
+@@ -537,7 +544,14 @@ sdmmc3: mmc@78000400 {
+ 		assigned-clock-rates = <100000000>;
+ 
+ 		max-frequency = <100000000>;
++		/* DAT1 is the SDIO interrupt line, used as a GPIO during a sleep */
++		/delete-property/ interrupts;
++		interrupts-extended = <&lic GIC_SPI 19 IRQ_TYPE_LEVEL_HIGH>,
++				      <&gpio TEGRA_GPIO(B, 6) IRQ_TYPE_LEVEL_LOW>;
++		interrupt-names = "sdhci", "wakeup";
++
+ 		keep-power-in-suspend;
++		wakeup-source;
+ 		cap-power-off-card;
+ 		bus-width = <4>;
+ 		non-removable;
+@@ -552,13 +566,11 @@ wifi@1 {
+ 			reg = <1>;
+ 
+ 			/*
+-			 * WLAN host wake. ACPI: PU5, level, active high, pull-down.
+-			 * The chip drives it from its GPIO 16, the number hard-coded
+-			 * in the Windows driver (mwls97w8arm.sys 14.62.17215.91).
++			 * No interrupt and no marvell,wakeup-pin: the firmware
++			 * then signals a wake with the SDIO interrupt. ACPI has
++			 * PU5 for it (chip GPIO 16 in the Windows driver), but
++			 * this firmware never raises that.
+ 			 */
+-			interrupt-parent = <&gpio>;
+-			interrupts = <TEGRA_GPIO(U, 5) IRQ_TYPE_LEVEL_HIGH>;
+-			marvell,wakeup-pin = <16>;
+ 		};
+ 
+ 		// TODO test SDIO bluetooth binding
+diff --git a/drivers/base/power/main.c b/drivers/base/power/main.c
+index 189de5250..3432701e7 100644
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -22,6 +22,7 @@
+ #include <linux/export.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
++#include <linux/mfd/tps65910-sleep-trace.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm-trace.h>
+ #include <linux/pm_wakeirq.h>
+@@ -501,7 +502,9 @@ static int dpm_run_callback(pm_callback_t cb, struct device *dev,
+ 
+ 	pm_dev_dbg(dev, state, info);
+ 	trace_device_pm_callback_start(dev, info, state.event);
++	sleep_trace_device_start(dev, info, state);
+ 	error = cb(dev);
++	sleep_trace_device_end(dev, info, state);
+ 	trace_device_pm_callback_end(dev, error);
+ 	suspend_report_result(dev, cb, error);
+ 
+diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
+index b67692260..9c37f2036 100644
+--- a/drivers/mfd/Makefile
++++ b/drivers/mfd/Makefile
+@@ -103,7 +103,7 @@ obj-$(CONFIG_MFD_TPS65086)	+= tps65086.o
+ obj-$(CONFIG_MFD_TPS65217)	+= tps65217.o
+ obj-$(CONFIG_MFD_TPS65218)	+= tps65218.o
+ obj-$(CONFIG_MFD_TPS65219)	+= tps65219.o
+-obj-$(CONFIG_MFD_TPS65910)	+= tps65910.o
++obj-$(CONFIG_MFD_TPS65910)	+= tps65910.o tps65910-sleep-trace.o
+ obj-$(CONFIG_MFD_TPS65912)	+= tps65912-core.o
+ obj-$(CONFIG_MFD_TPS65912_I2C)	+= tps65912-i2c.o
+ obj-$(CONFIG_MFD_TPS65912_SPI)  += tps65912-spi.o
+diff --git a/drivers/mfd/tps65910-sleep-trace.c b/drivers/mfd/tps65910-sleep-trace.c
+new file mode 100644
+index 000000000..2f1065527
+--- /dev/null
++++ b/drivers/mfd/tps65910-sleep-trace.c
+@@ -0,0 +1,247 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Record how far a system sleep got in the TPS65911 backup registers.
++ *
++ * The Surface RT has no serial port, and a hang during suspend or resume is
++ * only left by holding the power button, which clears the RAM and so pstore.
++ * The PMIC's backup registers are in the same always-on domain as its RTC and
++ * keep their contents, so the next boot can tell where the sleep stopped.
++ *
++ * BCK1: stage, BCK2-3: hash of the device name, BCK4: sleep count,
++ * BCK5: check byte. The I2C controller doesn't work between the noirq suspend
++ * and the noirq resume, so all of that is one stage.
++ */
++
++#include <linux/device.h>
++#include <linux/i2c.h>
++#include <linux/ktime.h>
++#include <linux/mfd/tps65910.h>
++#include <linux/mfd/tps65910-sleep-trace.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/suspend.h>
++
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "sleep_trace."
++
++static bool enabled = true;
++module_param(enabled, bool, 0644);
++MODULE_PARM_DESC(enabled, "record the progress of a sleep in the PMIC");
++
++#define MAX_IN_FLIGHT	32
++
++struct in_flight {
++	const struct device *dev;
++	u16 hash;
++	u8 stage;
++};
++
++static DEFINE_MUTEX(trace_lock);
++static struct in_flight in_flight[MAX_IN_FLIGHT];
++static const struct device *recorded;
++static struct regmap *trace_map;
++static struct device *trace_i2c;
++static bool active;
++static u8 count;
++static unsigned int writes, errors;
++static u64 spent_ns;
++
++static const char * const stage_names[] = {
++	[SLEEP_TRACE_DONE]	= "done",
++	[SLEEP_TRACE_PREPARE]	= "prepare (freezing tasks)",
++	[SLEEP_TRACE_SUSPEND]	= "device suspend",
++	[SLEEP_TRACE_LATE]	= "late device suspend",
++	[SLEEP_TRACE_DEEP]	= "noirq suspend, asleep or noirq resume",
++	[SLEEP_TRACE_EARLY]	= "early device resume",
++	[SLEEP_TRACE_RESUME]	= "device resume",
++	[SLEEP_TRACE_FINISH]	= "finish (thawing tasks)",
++};
++
++static u8 check_byte(const u8 *b)
++{
++	return 0xa5 ^ b[0] ^ (b[1] << 1 | b[1] >> 7) ^
++	       (b[2] << 2 | b[2] >> 6) ^ (b[3] << 3 | b[3] >> 5);
++}
++
++/* FNV-1a folded to 16 bits; build/wowlan/sleep-trace.py has the same */
++static u16 name_hash(const char *name)
++{
++	u32 h = 0x811c9dc5;
++
++	while (*name) {
++		h ^= (u8)*name++;
++		h *= 0x01000193;
++	}
++	return h ^ (h >> 16);
++}
++
++static void trace_write(u8 stage, u16 hash)
++{
++	u8 b[5] = { stage, hash >> 8, hash & 0xff, count };
++	u64 start = ktime_get_ns();
++
++	b[4] = check_byte(b);
++	if (regmap_bulk_write(trace_map, TPS65910_BCK1, b, sizeof(b)))
++		errors++;
++	writes++;
++	spent_ns += ktime_get_ns() - start;
++}
++
++/* A stage without a device */
++void sleep_trace_stage(u8 stage)
++{
++	guard(mutex)(&trace_lock);
++
++	if (!active)
++		return;
++	recorded = NULL;
++	trace_write(stage, 0);
++}
++
++static u8 device_stage(const char *info, pm_message_t state)
++{
++	bool resume = state.event & PM_EVENT_RESUME;
++
++	if (str_has_prefix(info, "noirq "))
++		return SLEEP_TRACE_DEEP;
++	if (str_has_prefix(info, "late "))
++		return SLEEP_TRACE_LATE;
++	if (str_has_prefix(info, "early "))
++		return SLEEP_TRACE_EARLY;
++	return resume ? SLEEP_TRACE_RESUME : SLEEP_TRACE_SUSPEND;
++}
++
++void sleep_trace_device_start(const struct device *dev, const char *info,
++			      pm_message_t state)
++{
++	u8 stage = device_stage(info, state);
++	int i;
++
++	if (stage == SLEEP_TRACE_DEEP)
++		return;
++
++	guard(mutex)(&trace_lock);
++
++	if (!active)
++		return;
++
++	for (i = 0; i < MAX_IN_FLIGHT; i++) {
++		if (in_flight[i].dev)
++			continue;
++		in_flight[i].dev = dev;
++		in_flight[i].hash = name_hash(dev_name(dev));
++		in_flight[i].stage = stage;
++		break;
++	}
++	recorded = dev;
++	trace_write(stage, name_hash(dev_name(dev)));
++}
++
++/*
++ * Devices are handled in parallel. When the recorded one is done, record one
++ * that isn't, so a device that hangs is what remains in the registers.
++ */
++void sleep_trace_device_end(const struct device *dev, const char *info,
++			    pm_message_t state)
++{
++	int i;
++
++	if (device_stage(info, state) == SLEEP_TRACE_DEEP)
++		return;
++
++	guard(mutex)(&trace_lock);
++
++	if (!active)
++		return;
++
++	for (i = 0; i < MAX_IN_FLIGHT; i++)
++		if (in_flight[i].dev == dev)
++			in_flight[i].dev = NULL;
++
++	if (recorded != dev)
++		return;
++	recorded = NULL;
++
++	for (i = 0; i < MAX_IN_FLIGHT; i++) {
++		if (!in_flight[i].dev)
++			continue;
++		recorded = in_flight[i].dev;
++		trace_write(in_flight[i].stage, in_flight[i].hash);
++		return;
++	}
++}
++
++static int sleep_trace_notify(struct notifier_block *nb, unsigned long event,
++			      void *unused)
++{
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		if (!enabled)
++			break;
++		/* Keep I2C usable after the core disables its runtime PM */
++		if (pm_runtime_resume_and_get(trace_i2c) < 0)
++			break;
++		scoped_guard(mutex, &trace_lock) {
++			memset(in_flight, 0, sizeof(in_flight));
++			writes = 0;
++			errors = 0;
++			spent_ns = 0;
++			count++;
++			active = true;
++		}
++		sleep_trace_stage(SLEEP_TRACE_PREPARE);
++		break;
++	case PM_POST_SUSPEND:
++		if (!active)
++			break;
++		sleep_trace_stage(SLEEP_TRACE_DONE);
++		scoped_guard(mutex, &trace_lock)
++			active = false;
++		pm_runtime_put(trace_i2c);
++		pr_info("sleep trace: sleep %u done, %u writes in %llu us, %u errors\n",
++			count, writes, div_u64(spent_ns, 1000), errors);
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block sleep_trace_nb = {
++	.notifier_call = sleep_trace_notify,
++};
++
++void sleep_trace_init(struct i2c_client *i2c, struct regmap *map)
++{
++	u8 b[5];
++	int ret;
++
++	if (trace_map || !i2c->adapter->dev.parent)
++		return;
++
++	ret = regmap_bulk_read(map, TPS65910_BCK1, b, sizeof(b));
++	if (ret) {
++		pr_err("sleep trace: can't read the backup registers: %d\n", ret);
++		return;
++	}
++
++	if (b[4] == check_byte(b) && b[0] < ARRAY_SIZE(stage_names)) {
++		count = b[3];
++		if (b[0] == SLEEP_TRACE_DONE)
++			pr_info("sleep trace: last sleep (%u) finished\n", count);
++		else
++			pr_warn("sleep trace: sleep %u DID NOT FINISH: stage %u, %s, device hash %02x%02x\n",
++				count, b[0], stage_names[b[0]], b[1], b[2]);
++	} else if (memchr_inv(b, 0, sizeof(b))) {
++		/* Somebody else's data, such as the firmware's: leave it alone */
++		pr_warn("sleep trace: off, the backup registers are in use: %5ph\n", b);
++		return;
++	} else {
++		pr_info("sleep trace: backup registers empty\n");
++	}
++
++	trace_map = map;
++	trace_i2c = i2c->adapter->dev.parent;
++	register_pm_notifier(&sleep_trace_nb);
++}
+diff --git a/drivers/mfd/tps65910.c b/drivers/mfd/tps65910.c
+index 016b65957..5841a3905 100644
+--- a/drivers/mfd/tps65910.c
++++ b/drivers/mfd/tps65910.c
+@@ -19,6 +19,7 @@
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/mfd/tps65910.h>
++#include <linux/mfd/tps65910-sleep-trace.h>
+ #include <linux/of.h>
+ #include <linux/property.h>
+ 
+@@ -503,6 +504,8 @@ static int tps65910_i2c_probe(struct i2c_client *i2c)
+ 	tps65910_irq_init(tps65910, init_data->irq, init_data);
+ 	tps65910_ck32k_init(tps65910, pmic_plat_data);
+ 	tps65910_sleepinit(tps65910, pmic_plat_data);
++	if (chip_id == TPS65911)
++		sleep_trace_init(i2c, tps65910->regmap);
+ 
+ 	if (pmic_plat_data->pm_off) {
+ 		/*
+diff --git a/drivers/mmc/core/sdio.c b/drivers/mmc/core/sdio.c
+index 83085e764..2902d7cc2 100644
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -1009,6 +1009,9 @@ static int mmc_sdio_pre_suspend(struct mmc_host *host)
+ {
+ 	int i;
+ 
++	/* For this suspend the function drivers decide again about waking */
++	host->pm_flags &= ~MMC_PM_WAKE_SDIO_IRQ;
++
+ 	for (i = 0; i < host->card->sdio_funcs; i++) {
+ 		struct sdio_func *func = host->card->sdio_func[i];
+ 		if (func && sdio_func_present(func) && func->dev.driver) {
+@@ -1047,6 +1050,13 @@ static int mmc_sdio_suspend(struct mmc_host *host)
+ {
+ 	WARN_ON(host->sdio_irqs && !mmc_card_keep_power(host));
+ 
++	/*
++	 * An interrupt that is cancelled below stays pending in the card and
++	 * would end the sleep at once if the card may wake the system.
++	 */
++	if (mmc_card_keep_power(host) && mmc_card_wake_sdio_irq(host))
++		flush_work(&host->sdio_irq_work);
++
+ 	/* Prevent processing of SDIO IRQs in suspended state. */
+ 	mmc_card_set_suspended(host->card);
+ 	cancel_work_sync(&host->sdio_irq_work);
+diff --git a/drivers/mmc/host/sdhci-tegra.c b/drivers/mmc/host/sdhci-tegra.c
+index b1da35b81..fd4e7f3eb 100644
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -18,6 +18,8 @@
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/mmc.h>
+ #include <linux/mmc/slot-gpio.h>
++#include <linux/interrupt.h>
++#include <linux/suspend.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+@@ -183,6 +185,9 @@ struct sdhci_tegra {
+ 	unsigned long curr_clk_rate;
+ 	u8 tuned_tap_delay;
+ 	u32 stream_id;
++
++	int sdio_wake_irq;
++	bool sdio_wake_armed;
+ };
+ 
+ static u16 tegra_sdhci_readw(struct sdhci_host *host, int reg)
+@@ -1737,6 +1742,12 @@ static int sdhci_tegra_probe(struct platform_device *pdev)
+ 
+ 	tegra_sdhci_parse_dt(host);
+ 
++	/* DAT1 as a GPIO, see sdhci_tegra_arm_sdio_wake() */
++	tegra_host->sdio_wake_irq = platform_get_irq_byname_optional(pdev,
++								     "wakeup");
++	if (tegra_host->sdio_wake_irq == -EPROBE_DEFER)
++		return -EPROBE_DEFER;
++
+ 	if (tegra_host->soc_data->nvquirks & NVQUIRK_PROGRAM_STREAMID &&
+ 	    !tegra_dev_iommu_get_stream_id(&pdev->dev, &tegra_host->stream_id)) {
+ 		dev_warn(mmc_dev(host->mmc), "missing IOMMU stream ID\n");
+@@ -1880,6 +1891,69 @@ static int sdhci_tegra_runtime_resume(struct device *dev)
+ 	return clk_prepare_enable(pltfm_host->clk);
+ }
+ 
++/*
++ * Wake on the SDIO interrupt. The controller can't see it while its clock is
++ * stopped, so for the time of the sleep DAT1 becomes a GPIO interrupt. The core
++ * has put the card in 1-bit mode by then, where DAT1 is the interrupt line and
++ * needs no clock. Requesting the interrupt takes the pin away from the
++ * controller, freeing it gives the pin back, so neither can stay for longer.
++ */
++static irqreturn_t sdhci_tegra_sdio_wake(int irq, void *data)
++{
++	struct sdhci_host *host = data;
++
++	/* The line stays low until the card's driver has been resumed */
++	disable_irq_nosync(irq);
++	dev_info(mmc_dev(host->mmc), "SDIO wake interrupt\n");
++	pm_system_wakeup();
++
++	return IRQ_HANDLED;
++}
++
++static void sdhci_tegra_arm_sdio_wake(struct sdhci_host *host)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++	struct device *dev = mmc_dev(host->mmc);
++	int ret;
++
++	if (tegra_host->sdio_wake_irq <= 0 ||
++	    !mmc_card_keep_power(host->mmc) ||
++	    !mmc_card_wake_sdio_irq(host->mmc))
++		return;
++
++	/* An error costs the wake, not the sleep */
++	ret = request_irq(tegra_host->sdio_wake_irq, sdhci_tegra_sdio_wake,
++			  IRQF_NO_AUTOEN, "sdio_wake", host);
++	if (ret) {
++		dev_err(dev, "no SDIO wake interrupt: %d\n", ret);
++		return;
++	}
++
++	ret = enable_irq_wake(tegra_host->sdio_wake_irq);
++	if (ret) {
++		dev_err(dev, "can't wake on the SDIO interrupt: %d\n", ret);
++		free_irq(tegra_host->sdio_wake_irq, host);
++		return;
++	}
++
++	tegra_host->sdio_wake_armed = true;
++	enable_irq(tegra_host->sdio_wake_irq);
++}
++
++static void sdhci_tegra_disarm_sdio_wake(struct sdhci_host *host)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_tegra *tegra_host = sdhci_pltfm_priv(pltfm_host);
++
++	if (!tegra_host->sdio_wake_armed)
++		return;
++
++	disable_irq_wake(tegra_host->sdio_wake_irq);
++	free_irq(tegra_host->sdio_wake_irq, host);
++	tegra_host->sdio_wake_armed = false;
++}
++
+ static int sdhci_tegra_suspend(struct device *dev)
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
+@@ -1904,7 +1978,11 @@ static int sdhci_tegra_suspend(struct device *dev)
+ 		return ret;
+ 	}
+ 
+-	return mmc_gpio_set_cd_wake(host->mmc, true);
++	ret = mmc_gpio_set_cd_wake(host->mmc, true);
++	if (!ret)
++		sdhci_tegra_arm_sdio_wake(host);
++
++	return ret;
+ }
+ 
+ static int sdhci_tegra_resume(struct device *dev)
+@@ -1912,6 +1990,8 @@ static int sdhci_tegra_resume(struct device *dev)
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	sdhci_tegra_disarm_sdio_wake(host);
++
+ 	ret = mmc_gpio_set_cd_wake(host->mmc, false);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/net/wireless/marvell/mwifiex/cfg80211.c b/drivers/net/wireless/marvell/mwifiex/cfg80211.c
+index 0bc15001a..7623a9e35 100644
+--- a/drivers/net/wireless/marvell/mwifiex/cfg80211.c
++++ b/drivers/net/wireless/marvell/mwifiex/cfg80211.c
+@@ -3599,6 +3599,7 @@ static int mwifiex_cfg80211_suspend(struct wiphy *wiphy,
+ 	struct mwifiex_private *sta_priv =
+ 			mwifiex_get_priv(adapter, MWIFIEX_BSS_ROLE_STA);
+ 
++	adapter->wowlan_active = false;
+ 	sta_priv->scan_aborting = true;
+ 	for (i = 0; i < adapter->priv_num; i++) {
+ 		priv = adapter->priv[i];
+@@ -3674,6 +3675,7 @@ static int mwifiex_cfg80211_suspend(struct wiphy *wiphy,
+ 		mwifiex_clear_mef_filter_enh(sta_priv);
+ 		goto no_wowlan;
+ 	}
++	adapter->wowlan_active = true;
+ 
+ done:
+ 	sta_priv->scan_aborting = false;
+@@ -3703,6 +3705,8 @@ static int mwifiex_cfg80211_resume(struct wiphy *wiphy)
+ 	int i;
+ 	bool report_wakeup_reason = true;
+ 
++	adapter->wowlan_active = false;
++
+ 	for (i = 0; i < adapter->priv_num; i++) {
+ 		priv = adapter->priv[i];
+ 		if (priv->netdev)
+diff --git a/drivers/net/wireless/marvell/mwifiex/fw.h b/drivers/net/wireless/marvell/mwifiex/fw.h
+index f8ce5c393..7922efd51 100644
+--- a/drivers/net/wireless/marvell/mwifiex/fw.h
++++ b/drivers/net/wireless/marvell/mwifiex/fw.h
+@@ -578,6 +578,7 @@ enum mwifiex_channel_flags {
+ #define EVENT_BW_CHANGE                 0x00000048
+ #define EVENT_UAP_MIC_COUNTERMEASURES   0x0000004c
+ #define EVENT_HOSTWAKE_STAIE		0x0000004d
++#define EVENT_MEF_HOST_WAKEUP           0x0000004f
+ #define EVENT_CHANNEL_SWITCH_ANN        0x00000050
+ #define EVENT_TDLS_GENERIC_EVENT        0x00000052
+ #define EVENT_RADAR_DETECTED		0x00000053
+diff --git a/drivers/net/wireless/marvell/mwifiex/main.h b/drivers/net/wireless/marvell/mwifiex/main.h
+index dbebe3e3d..81d8928ab 100644
+--- a/drivers/net/wireless/marvell/mwifiex/main.h
++++ b/drivers/net/wireless/marvell/mwifiex/main.h
+@@ -1032,6 +1032,8 @@ struct mwifiex_adapter {
+ 	bool wake_by_wifi;
+ 	/* Firmware rejects MEF_CFG and takes MEF_CFG_ENH instead */
+ 	bool mef_enh;
++	/* This sleep may be ended by WoWLAN */
++	bool wowlan_active;
+ 	/* The pattern in mef_enh_cfg is set in the firmware */
+ 	bool mef_enh_active;
+ 	struct mwifiex_ds_mef_cfg_enh mef_enh_cfg;
+diff --git a/drivers/net/wireless/marvell/mwifiex/sdio.c b/drivers/net/wireless/marvell/mwifiex/sdio.c
+index a7a351393..226f3c584 100644
+--- a/drivers/net/wireless/marvell/mwifiex/sdio.c
++++ b/drivers/net/wireless/marvell/mwifiex/sdio.c
+@@ -938,6 +938,15 @@ static int mwifiex_sdio_suspend(struct device *dev)
+ 		    "cmd: suspend with MMC_PM_KEEP_POWER\n");
+ 	ret = sdio_set_host_pm_flags(func, MMC_PM_KEEP_POWER);
+ 
++	/* Without a wake GPIO the firmware signals with the SDIO interrupt */
++	if (!ret && adapter->wowlan_active && adapter->irq_wakeup < 0) {
++		if (pm_flag & MMC_PM_WAKE_SDIO_IRQ)
++			sdio_set_host_pm_flags(func, MMC_PM_WAKE_SDIO_IRQ);
++		else
++			mwifiex_dbg(adapter, MSG,
++				    "WoWLAN: the SDIO host can't wake the system\n");
++	}
++
+ 	/* Indicate device suspended */
+ 	set_bit(MWIFIEX_IS_SUSPENDED, &adapter->work_flags);
+ 	clear_bit(MWIFIEX_IS_HS_ENABLING, &adapter->work_flags);
+diff --git a/drivers/net/wireless/marvell/mwifiex/sta_event.c b/drivers/net/wireless/marvell/mwifiex/sta_event.c
+index fecd88967..d270fff2b 100644
+--- a/drivers/net/wireless/marvell/mwifiex/sta_event.c
++++ b/drivers/net/wireless/marvell/mwifiex/sta_event.c
+@@ -5,6 +5,8 @@
+  * Copyright 2011-2020 NXP
+  */
+ 
++#include <linux/suspend.h>
++
+ #include "decl.h"
+ #include "ioctl.h"
+ #include "util.h"
+@@ -1084,6 +1086,14 @@ int mwifiex_process_sta_event(struct mwifiex_private *priv)
+ 		mwifiex_dbg(adapter, EVENT, "event: firmware debug info\n");
+ 		mwifiex_fw_dump_info_event(priv, adapter->event_skb);
+ 		break;
++	case EVENT_MEF_HOST_WAKEUP:
++		mwifiex_dbg(adapter, MSG, "WoWLAN: the wake filter matched\n");
++		/* The card interrupt is the wake source. Here it was handled
++		 * before the sleep was complete, so end that.
++		 */
++		if (adapter->wowlan_active)
++			pm_system_wakeup();
++		break;
+ 	/* Debugging event; not used, but let's not print an ERROR for it. */
+ 	case EVENT_UNKNOWN_DEBUG:
+ 		mwifiex_dbg(adapter, EVENT, "event: debug\n");
+diff --git a/include/linux/mfd/tps65910-sleep-trace.h b/include/linux/mfd/tps65910-sleep-trace.h
+new file mode 100644
+index 000000000..7c6ffc28f
+--- /dev/null
++++ b/include/linux/mfd/tps65910-sleep-trace.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_MFD_TPS65910_SLEEP_TRACE_H
++#define __LINUX_MFD_TPS65910_SLEEP_TRACE_H
++
++#include <linux/pm.h>
++#include <linux/types.h>
++
++struct device;
++struct i2c_client;
++struct regmap;
++
++enum sleep_trace_stage {
++	SLEEP_TRACE_DONE,
++	SLEEP_TRACE_PREPARE,
++	SLEEP_TRACE_SUSPEND,
++	SLEEP_TRACE_LATE,
++	SLEEP_TRACE_DEEP,
++	SLEEP_TRACE_EARLY,
++	SLEEP_TRACE_RESUME,
++	SLEEP_TRACE_FINISH,
++};
++
++#if IS_BUILTIN(CONFIG_MFD_TPS65910) && IS_ENABLED(CONFIG_PM_SLEEP)
++void sleep_trace_init(struct i2c_client *i2c, struct regmap *map);
++void sleep_trace_stage(u8 stage);
++void sleep_trace_device_start(const struct device *dev, const char *info,
++			      pm_message_t state);
++void sleep_trace_device_end(const struct device *dev, const char *info,
++			    pm_message_t state);
++#else
++static inline void sleep_trace_init(struct i2c_client *i2c, struct regmap *map) {}
++static inline void sleep_trace_stage(u8 stage) {}
++static inline void sleep_trace_device_start(const struct device *dev,
++					    const char *info,
++					    pm_message_t state) {}
++static inline void sleep_trace_device_end(const struct device *dev,
++					  const char *info,
++					  pm_message_t state) {}
++#endif
++
++#endif
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index 57c442686..7546390e4 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -24,6 +24,7 @@
+ #include <linux/slab.h>
+ #include <linux/export.h>
+ #include <linux/suspend.h>
++#include <linux/mfd/tps65910-sleep-trace.h>
+ #include <linux/syscore_ops.h>
+ #include <linux/swait.h>
+ #include <linux/ftrace.h>
+@@ -433,6 +434,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	if (error)
+ 		goto Devices_early_resume;
+ 
++	sleep_trace_stage(SLEEP_TRACE_DEEP);
+ 	error = dpm_suspend_noirq(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("noirq suspend of devices failed\n");
+@@ -487,6 +489,7 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	dpm_resume_noirq(PMSG_RESUME);
+ 
+  Platform_early_resume:
++	sleep_trace_stage(SLEEP_TRACE_EARLY);
+ 	platform_resume_early(state);
+ 
+  Devices_early_resume:
+@@ -536,6 +539,7 @@ int suspend_devices_and_enter(suspend_state_t state)
+  Resume_devices:
+ 	suspend_test_start();
+ 	dpm_resume_end(PMSG_RESUME);
++	sleep_trace_stage(SLEEP_TRACE_FINISH);
+ 	suspend_test_finish("resume devices");
+ 	trace_suspend_resume(TPS("console_resume_all"), state, true);
+ 	console_resume_all();

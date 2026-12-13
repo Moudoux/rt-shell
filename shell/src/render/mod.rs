@@ -12,6 +12,7 @@ pub mod kit;
 pub mod layer;
 pub mod login_wall;
 pub mod preload;
+pub mod scanout;
 pub mod screenshot;
 pub mod text;
 pub mod wallpaper;
@@ -21,7 +22,7 @@ use std::time::Duration;
 use smithay::{
     backend::renderer::{
         element::{
-            AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage, RenderElementStates, default_primary_scanout_output_compare,
+            Element, Id, Kind, RenderElement, UnderlyingStorage, RenderElementStates, default_primary_scanout_output_compare,
             memory::MemoryRenderBufferRenderElement, surface::WaylandSurfaceRenderElement,
             utils::{Relocate, RelocateRenderElement, RescaleRenderElement, select_dmabuf_feedback},
         },
@@ -64,6 +65,7 @@ smithay::backend::renderer::element::render_elements! {
     Scaled=ScaledElement,
     Solid=SolidColorRenderElement,
     Texture=TextureRenderElement<GlesTexture>,
+    Video=scanout::ScanoutElement,
 }
 
 type Moved = RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>;
@@ -141,6 +143,7 @@ impl std::fmt::Debug for OutputElement {
             Self::Scaled(e) => f.debug_tuple("Scaled").field(e).finish(),
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
             Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
+            Self::Video(e) => f.debug_tuple("Video").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -182,6 +185,7 @@ pub fn output_elements(
     overview: Option<&Overview>,
     decorations: Vec<OutputElement>,
     locked: bool,
+    guest: Option<&Window>,
 ) -> Vec<OutputElement> {
     let Some(output_geo) = space.output_geometry(output) else {
         return Vec::new();
@@ -194,19 +198,26 @@ pub fn output_elements(
     }
     // The top layers (on-screen keyboard, Control Center) are above everything else, topmost first.
     elements.extend(top.into_iter().map(OutputElement::Ui));
-    // Locked: nothing else. No app, Home, switch or Overview pixels may reach the screen (lock.rs); without
-    // a lock element the output shows only the clear colour.
-    if locked {
-        return elements;
-    }
-
     // The space stores the window geometry origin; the buffer starts geometry.loc earlier (CSD shadows).
+    // A surface holding a YU12 dmabuf becomes a scanout-only element (render/scanout.rs).
     let surfaces = |renderer: &mut GlesRenderer, window: &Window, loc: Point<i32, Logical>, alpha: f32| {
         let render_loc = (loc - window.geometry().loc - output_geo.loc).to_physical_precise_round(scale);
-        AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
-            window, renderer, render_loc, scale, alpha,
-        )
+        scanout::window_elements(renderer, window, render_loc, scale, alpha).into_iter().map(|e| match e {
+            scanout::TreeElement::Surface(e) => OutputElement::Surface(e),
+            scanout::TreeElement::Video(e) => OutputElement::Video(e),
+        })
     };
+
+    // Locked: nothing else but the lock's guest. No other app, Home, switch or Overview pixels may reach the
+    // screen (lock.rs); without a guest or a lock element the output shows only the clear colour.
+    if locked {
+        if let Some(w) = guest
+            && let Some(loc) = space.element_location(w)
+        {
+            elements.extend(surfaces(renderer, w, loc, 1.0));
+        }
+        return elements;
+    }
 
     if let Some(sw) = switch {
         push_scaled(&mut elements, renderer, &sw.windows, sw.area, sw.pose(), claim_opaque(), output_geo, scale);
@@ -287,7 +298,7 @@ pub fn output_elements(
     }
     if let Some(sw) = switch {
         for (window, loc) in sw.under.iter().rev() {
-            elements.extend(surfaces(renderer, window, *loc, 1.0).into_iter().map(OutputElement::Surface));
+            elements.extend(surfaces(renderer, window, *loc, 1.0));
         }
     }
 
@@ -302,7 +313,7 @@ pub fn output_elements(
             continue;
         }
         let Some(loc) = space.element_location(window) else { continue };
-        elements.extend(surfaces(renderer, window, loc, 1.0).into_iter().map(OutputElement::Surface));
+        elements.extend(surfaces(renderer, window, loc, 1.0));
     }
     elements
 }
@@ -378,10 +389,16 @@ fn push_scaled(
         let main = crate::winconf::surface(window).map(|s| Id::from_wayland_resource(&s));
         let g = window.geometry();
         let render_loc = (*loc - g.loc - output_geo.loc).to_physical_precise_round(scale);
-        let surfaces = AsRenderElements::<GlesRenderer>::render_elements::<WaylandSurfaceRenderElement<GlesRenderer>>(
-            window, renderer, render_loc, scale, pose.alpha,
-        );
+        let surfaces = scanout::window_elements(renderer, window, render_loc, scale, pose.alpha);
         for e in surfaces {
+            // A scanout-only surface is drawn black while scaled (grate cannot sample YU12).
+            let e = match e {
+                scanout::TreeElement::Surface(e) => e,
+                scanout::TreeElement::Video(v) => {
+                    elements.push(OutputElement::Video(v.scaled(origin_px, pose.scale, center_px - origin_px)));
+                    continue;
+                }
+            };
             let opaque = (claim && Some(e.id()) == main.as_ref()).then(|| {
                 let s = scale.x * pose.scale;
                 let (x0, y0) = ((g.loc.x as f64 * s).ceil() as i32, (g.loc.y as f64 * s).ceil() as i32);

@@ -18,6 +18,7 @@ udev = [
   "smithay/backend_udev",
   "smithay/backend_session_libseat",
   "dep:smithay-drm-extras",
+  "dep:drm-ffi",
 ]
 # Scripted lock-screen tests: the lock accepts only a fixed test PIN and never calls PAM. Never in
 # a default build (services/auth.rs).
@@ -37,6 +38,8 @@ tracing = { version = "0.1", features = ["max_level_trace", "release_max_level_d
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = "0.3"
 xcursor = "0.3"
+# The raw mode struct for the panel's 60 Hz mode (backend/udev.rs panel_mode); already in the tree through drm.
+drm-ffi = { version = "0.9", optional = true }
 smithay-drm-extras = { path = "../sources/smithay/smithay-drm-extras", default-features = false, optional = true }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 # SVG icons only: no text, system fonts or embedded raster images.

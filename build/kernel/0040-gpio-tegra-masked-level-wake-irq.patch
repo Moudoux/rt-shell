@@ -1,0 +1,98 @@
+Subject: [PATCH] gpio: tegra: don't unmask an active level wake interrupt behind the irq core's back
+
+The irq core masks a wake interrupt when it fires during a suspend. tegra_gpio_resume() then wrote back the enable
+bits saved before the sleep, and tegra_gpio_suspend() wrote the wake mask, so the interrupt was enabled in the hardware
+while the core took it for masked. mask_irq() returns early for a masked interrupt, so a level interrupt whose line is
+still active fired forever in the noirq phase and the machine hung (power button dead). Edge interrupts are not affected.
+
+Found by reading the code after two hangs of the Surface RT with wake on WLAN (notes/26). Not proven by a trace.
+
+Also log when the SDIO wake interrupt (patch 0039) is armed.
+
+--- a/drivers/gpio/gpio-tegra.c
++++ b/drivers/gpio/gpio-tegra.c
+@@ -460,10 +460,35 @@
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
++/*
++ * Level interrupts of a port that the interrupt core has masked. The core masks
++ * a wake interrupt when it fires, and the line stays active until the driver of
++ * the device runs again. Enabled here behind its back, such an interrupt fires
++ * forever: the core takes it for masked and never masks it again.
++ */
++static u32 tegra_gpio_masked_level_irqs(struct tegra_gpio_info *tgi,
++					unsigned int gpio, unsigned long enb)
++{
++	struct irq_data *d;
++	unsigned int bit;
++	u32 masked = 0;
++
++	for_each_set_bit(bit, &enb, 8) {
++		d = irq_get_irq_data(irq_find_mapping(tgi->gc.irq.domain,
++						      gpio + bit));
++		if (d && irqd_is_level_type(d) && irqd_irq_masked(d))
++			masked |= BIT(bit);
++	}
++
++	return masked;
++}
++
+ static int tegra_gpio_resume(struct device *dev)
+ {
+ 	struct tegra_gpio_info *tgi = dev_get_drvdata(dev);
++	unsigned long flags;
+ 	unsigned int b, p;
++	u32 enb;
+ 
+ 	for (b = 0; b < tgi->bank_count; b++) {
+ 		struct tegra_gpio_bank *bank = &tgi->bank_info[b];
+@@ -487,8 +512,12 @@
+ 					  GPIO_OE(tgi, gpio));
+ 			tegra_gpio_writel(tgi, bank->int_lvl[p],
+ 					  GPIO_INT_LVL(tgi, gpio));
+-			tegra_gpio_writel(tgi, bank->int_enb[p],
+-					  GPIO_INT_ENB(tgi, gpio));
++
++			local_irq_save(flags);
++			enb = bank->int_enb[p];
++			enb &= ~tegra_gpio_masked_level_irqs(tgi, gpio, enb);
++			tegra_gpio_writel(tgi, enb, GPIO_INT_ENB(tgi, gpio));
++			local_irq_restore(flags);
+ 		}
+ 	}
+ 
+@@ -498,7 +527,9 @@
+ static int tegra_gpio_suspend(struct device *dev)
+ {
+ 	struct tegra_gpio_info *tgi = dev_get_drvdata(dev);
++	unsigned long flags;
+ 	unsigned int b, p;
++	u32 enb;
+ 
+ 	for (b = 0; b < tgi->bank_count; b++) {
+ 		struct tegra_gpio_bank *bank = &tgi->bank_info[b];
+@@ -525,8 +556,11 @@
+ 						GPIO_INT_LVL(tgi, gpio));
+ 
+ 			/* Enable gpio irq for wake up source */
+-			tegra_gpio_writel(tgi, bank->wake_enb[p],
+-					  GPIO_INT_ENB(tgi, gpio));
++			local_irq_save(flags);
++			enb = bank->wake_enb[p];
++			enb &= ~tegra_gpio_masked_level_irqs(tgi, gpio, enb);
++			tegra_gpio_writel(tgi, enb, GPIO_INT_ENB(tgi, gpio));
++			local_irq_restore(flags);
+ 		}
+ 	}
+ 
+--- a/drivers/mmc/host/sdhci-tegra.c
++++ b/drivers/mmc/host/sdhci-tegra.c
+@@ -1938,6 +1938,7 @@
+ 	}
+ 
+ 	tegra_host->sdio_wake_armed = true;
++	dev_info(dev, "SDIO wake armed\n");
+ 	enable_irq(tegra_host->sdio_wake_irq);
+ }
+ 

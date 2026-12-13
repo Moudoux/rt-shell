@@ -197,7 +197,8 @@ pub(super) fn battery_icon(percent: f32, charge: Charge) -> String {
         _ => "caution",
     };
     match charge {
-        Charge::Charging => format!("battery-{level}-charging-symbolic"),
+        // Plugged in but not charging gets the same icon: it shows that the charger is connected.
+        Charge::Charging | Charge::Pending => format!("battery-{level}-charging-symbolic"),
         // Breeze has no "-charged" variant.
         Charge::Full => "battery-full-charging-symbolic".into(),
         _ => format!("battery-{level}-symbolic"),
@@ -472,6 +473,16 @@ impl LockScreen {
         } else {
             self.lift.set_target(0.0);
         }
+        self.requests.push(Request::LockRested);
+        self.apply();
+    }
+
+    /// Come up over the lock's guest app, the curtain already lifted (the swipe that asked for it was its lift).
+    pub fn reveal(&mut self) {
+        self.now = self.now.max(self.clock.now().into());
+        self.last_input = self.now;
+        self.lift_curtain();
+        self.lift.set(1.0, 0.0);
         self.apply();
     }
 

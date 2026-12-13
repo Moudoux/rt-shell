@@ -449,6 +449,7 @@ impl State {
                 Request::OskKey(ev) => self.osk_key(ev),
                 Request::Reserve(px) => self.reserve_bottom(px),
                 Request::Lock(reason) => self.lock_session(reason),
+                Request::LockRested => self.lock_rested(),
                 Request::Unlock => self.unlock_session(),
                 Request::Wake => self.idle_wake(),
                 Request::ConfigChanged(config) => self.apply_config(*config),
@@ -921,6 +922,7 @@ impl State {
         let clear = self.theme.colors.background.premultiplied();
         let pointer = self.pointer.current_location();
         let decorations = self.decoration_elements();
+        let guest = self.lock_frame_guest();
         let Some((renderer, output)) = self.backend.screenshot_target() else {
             tracing::warn!("screenshot: no active output");
             return;
@@ -938,7 +940,7 @@ impl State {
         if let Some(sw) = self.switch.as_ref() {
             info!(pose = ?sw.pose(), style = ?sw.style, held = sw.held, p = sw.p.value, windows = sw.windows.len(), under = sw.under.len(), ui = ui.is_some(), "screenshot: switch");
         }
-        let elements = crate::render::output_elements(renderer, &self.space, &output, &mut self.cursor, pointer, ui, panel, self.switch.as_ref(), self.overview.as_ref(), decorations, locked);
+        let elements = crate::render::output_elements(renderer, &self.space, &output, &mut self.cursor, pointer, ui, panel, self.switch.as_ref(), self.overview.as_ref(), decorations, locked, guest.as_ref());
         if user {
             // The flash and the banner come once the file is written (`screenshot_done`).
             match crate::render::screenshot::pictures_dir() {
@@ -1183,11 +1185,26 @@ impl DmabufHandler for State {
     }
 
     fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: smithay::backend::allocator::dmabuf::Dmabuf, notifier: ImportNotifier) {
-        use smithay::backend::renderer::ImportDma;
-        let ok = self
-            .backend
-            .renderer()
-            .is_some_and(|r| r.import_dmabuf(&dmabuf, None).is_ok());
+        use smithay::backend::{allocator::{Buffer, Fourcc, Modifier}, renderer::ImportDma};
+        // YU12 (annex's decoded video) is only offered in the scanout tranche (backend/udev.rs) and can
+        // only be shown on a plane (render/scanout.rs): grate cannot import it, so check its layout here.
+        let ok = if dmabuf.format().code == Fourcc::Yuv420 {
+            let (w, h) = (dmabuf.width(), dmabuf.height());
+            let strides: Vec<u32> = dmabuf.strides().collect();
+            let ok = matches!(dmabuf.format().modifier, Modifier::Linear | Modifier::Invalid)
+                && strides.len() == 3
+                && w > 0
+                && h > 0
+                && strides[0] >= w
+                && strides[1] >= w.div_ceil(2)
+                && strides[2] >= w.div_ceil(2);
+            if !ok {
+                warn!(w, h, ?strides, modifier = ?dmabuf.format().modifier, "YU12 dmabuf rejected");
+            }
+            ok
+        } else {
+            self.backend.renderer().is_some_and(|r| r.import_dmabuf(&dmabuf, None).is_ok())
+        };
         if ok {
             let _ = notifier.successful::<State>();
         } else {
@@ -1564,4 +1581,21 @@ pub struct PanelFrames {
     pub max_gap: Duration,
     pub max_render: Duration,
     pub last: Option<std::time::Instant>,
+    /// RTSHELL_DEBUG_FPS breakdown (annex: Control Center over the video). Frames in which the top layer
+    /// changed (animation or drag; the rest only redrew for client commits), and `late` among those only.
+    pub anim_frames: u32,
+    pub anim_late: u32,
+    pub anim_max_gap: Duration,
+    /// The previous frame was an animation frame (gaps measured between animation frames only).
+    pub last_anim: bool,
+    /// The top layer elements' ids and commits in the last frame (a change = the UI moved).
+    pub last_commits: Vec<(smithay::backend::renderer::element::Id, smithay::backend::renderer::utils::CommitCounter)>,
+    /// Sums and maxima over all frames: UI prepare, element list, render_frame (CPU), GPU wait
+    /// (RTSHELL_GPU_TIMING=1: glFinish after render_frame, else zero), queue_frame (atomic commit).
+    pub sum: [Duration; 5],
+    pub max: [Duration; 5],
+    /// Queue to vblank (flip latency): frames whose flip took more than one refresh, and the maximum.
+    pub flips: u32,
+    pub slow_flips: u32,
+    pub max_flip: Duration,
 }

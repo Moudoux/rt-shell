@@ -52,12 +52,32 @@ impl Backlight {
     }
 }
 
+/// Is a charger connected? From UPower's line-power devices; None without any (or without UPower). Not the
+/// daemon's `OnBattery`: that is "battery state is discharging and no adapter online" (up-daemon.c), so it
+/// stays false for an unplugged battery that calls itself full.
+async fn ac_online(conn: &Connection) -> Option<bool> {
+    const LINE_POWER: u32 = 1;
+    let m = proxy(conn, UPOWER, "/org/freedesktop/UPower", "org.freedesktop.UPower").await.ok()?;
+    let devices = m.call::<_, _, Vec<OwnedObjectPath>>("EnumerateDevices", &()).await.ok()?;
+    let mut online = None;
+    for path in &devices {
+        let Ok(d) = proxy(conn, UPOWER, path.as_str(), "org.freedesktop.UPower.Device").await else { continue };
+        if d.get_property::<u32>("Type").await.ok() != Some(LINE_POWER) {
+            continue;
+        }
+        if let Ok(on) = d.get_property::<bool>("Online").await {
+            online = Some(online.unwrap_or(false) || on);
+        }
+    }
+    online
+}
+
 pub async fn battery(conn: &Connection) -> Option<Battery> {
     let p = proxy(conn, UPOWER, "/org/freedesktop/UPower/devices/DisplayDevice", "org.freedesktop.UPower.Device").await.ok()?;
     if !p.get_property::<bool>("IsPresent").await.ok()? {
         return None;
     }
-    let charge = match p.get_property::<u32>("State").await.unwrap_or(0) {
+    let state = match p.get_property::<u32>("State").await.unwrap_or(0) {
         1 => Charge::Charging,
         2 => Charge::Discharging,
         3 => Charge::Empty,
@@ -65,6 +85,10 @@ pub async fn battery(conn: &Connection) -> Option<Battery> {
         5 | 6 => Charge::Pending,
         _ => Charge::Unknown,
     };
+    // The battery's own state does not tell whether the charger is connected: the Surface's EC driver says
+    // "discharging" whenever it is not charging (also on AC near 100 %) and "full" at 100 % (also unplugged).
+    // (A change of the adapter's Online is a PropertiesChanged from UPower, so it triggers this read too.)
+    let charge = state.with_supply(ac_online(conn).await);
     Some(Battery {
         percent: p.get_property::<f64>("Percentage").await.ok()? as f32,
         charge,

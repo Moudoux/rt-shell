@@ -7,6 +7,14 @@
 _relfile=/usr/share/linux-surface-rt/kernelrelease
 _state=/var/lib/linux-surface-rt
 _dtb=/boot/dtbs/tegra30-microsoft-surface-rt.dtb
+# Known good release: while this is the fallback it stays the fallback, and the kernel being replaced is dropped.
+# Example: _pin=7.0.1-surface-rt-9. Empty = the replaced kernel becomes the fallback, as usual.
+_pin=
+
+_pinned() {
+  [ -n "$_pin" ] && [ "$(cat $_state/fallback-release 2>/dev/null)" = "$_pin" ] &&
+    [ -f /boot/zImage.old ] && [ -f $_dtb.fallback ] && [ -d "/usr/lib/modules/$_pin" ]
+}
 
 post_install() {
   depmod -a "$(cat $_relfile)"
@@ -14,6 +22,12 @@ post_install() {
 }
 
 pre_upgrade() {
+  if _pinned; then
+    rm -f $_state/upgrading-from
+    cat $_relfile > $_state/dropping
+    echo ">> linux-surface-rt: fallback entry stays $_pin."
+    return 0
+  fi
   cp -f /boot/zImage /boot/zImage.old
   cp -f $_dtb $_dtb.fallback
   mkdir -p $_state
@@ -26,6 +40,13 @@ pre_upgrade() {
 
 post_upgrade() {
   new=$(cat $_relfile)
+  if [ -f $_state/dropping ]; then
+    drop=$(cat $_state/dropping); rm -f $_state/dropping
+    [ -n "$drop" ] && [ "$drop" != "$new" ] && [ "$drop" != "$_pin" ] && rm -rf "/usr/lib/modules/$drop"
+    depmod -a "$new"
+    echo ">> linux-surface-rt: booting the new kernel needs an APX boot from the PC (boot-apx.sh boot)."
+    return 0
+  fi
   old=$(cat $_state/upgrading-from 2>/dev/null); rm -f $_state/upgrading-from
   if [ -n "$old" ] && [ "$old" != "$new" ] && [ -d "/usr/lib/modules/$old.keep" ]; then
     prev=$(cat $_state/fallback-release 2>/dev/null)

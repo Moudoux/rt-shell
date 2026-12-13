@@ -6,13 +6,16 @@
 |---|---|---|---|
 | Kernel | `sources/libre-tegra_linux` (branch `surface-rt` = upstream series; ours uncommitted) | `build/kernel/00NN-*.patch` | builds the working tree |
 | Mesa | `sources/libre-tegra_mesa` (same layout) | `build/mesa/grate-26.2.3-<pkgrel>.patch` | builds the working tree (mounted read-only into the container) |
-| KWin | `sources/kwin` (`--dev`) | `build/kde/fixups/kwin-surface-rt-gles2.patch` | the fixup adds the patch to Arch's PKGBUILD |
-| Kirigami | `sources/kirigami` (`--dev`) | `build/kde/fixups/kirigami-icon-plain.patch` | same |
+| rtshell | `shell/` | none, it lives here | `build/shell/build.sh shell --release` |
+| Smithay | `sources/smithay` (ours uncommitted) | `build/shell/smithay-surface-rt.patch` | rtshell builds against the working tree |
+| KWin | `sources/kwin` (`--kde-dev`) | `build/kde/fixups/kwin-surface-rt-gles2.patch` | the fixup adds the patch to Arch's PKGBUILD |
+| Kirigami | `sources/kirigami` (`--kde-dev`) | `build/kde/fixups/kirigami-icon-plain.patch` | same |
 | plasma-desktop | n/a | `build/kde/fixups/plasma-desktop-no-popup-disable.patch` | same |
 
 After editing a tree, export the patch again so the repo stays reproducible:
 
 ```sh
+git -C sources/smithay diff > build/shell/smithay-surface-rt.patch
 git -C sources/kwin diff > build/kde/fixups/kwin-surface-rt-gles2.patch
 # Mesa has new files too: include them
 ( cd sources/libre-tegra_mesa && git add -N . && git diff ) > build/mesa/grate-26.2.3-<pkgrel>.patch
@@ -20,6 +23,18 @@ git -C sources/kwin diff > build/kde/fixups/kwin-surface-rt-gles2.patch
 
 Also update the file name in `fetch-sources.sh` when the Mesa patch is renamed. For the kernel, keep one patch
 per change (`00NN-...`), and check that they still apply in order to the `surface-rt` branch.
+
+Comments in the code and the patches mention `DESKTOP-SHELL.md` and `notes/NN`. Those are the author's working notes and
+are not published.
+
+## rtshell
+
+- On the PC, in a window: `cd shell && cargo run --no-default-features --features winit -- --nested`.
+- Tests: `cargo test --no-default-features --features winit`.
+- On the tablet: `build/shell/build.sh shell --release`, then `build/shell/deploy.sh` copies the binary to `~/rtshell/`.
+  `rtshell-session` prefers that copy over the packaged one.
+- To ship a build, bump `pkgrel` in `build/repo/rtshell/PKGBUILD` and run `build/repo/make-repo.sh`.
+- Every visual value belongs in the theme files (`shell/assets/themes/`), not in the code.
 
 ## Version rules
 
@@ -39,6 +54,7 @@ changed files from `sources/kwin` and runs `makepkg -e`, which is much faster th
 
 ## Testing on the tablet
 
+- `build/shell/shot.sh`: a screenshot of the running rtshell session, taken over SSH.
 - `build/kde/deploy/test-grate.sh`: install test packages from `/tmp/pkgs` and start a Plasma test session
   with shader dumping. Run it as `alarm` on the tablet's own console.
 - `build/kde/deploy/shot.sh out.png`: a screenshot of the running KWin session, taken over SSH.

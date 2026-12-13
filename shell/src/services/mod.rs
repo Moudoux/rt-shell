@@ -54,8 +54,21 @@ pub enum Charge {
     Discharging,
     Empty,
     Full,
-    /// Plugged in but not charging (UPower "pending charge"/"pending discharge").
+    /// Plugged in but not charging (UPower "pending charge"/"pending discharge", or see `with_supply`).
     Pending,
+}
+
+impl Charge {
+    /// Correct a battery state with whether a charger is connected (None = unknown): a battery that is
+    /// "discharging" on the charger is plugged in, not charging; a "full" one without it is discharging. So
+    /// `Full` implies plugged in.
+    fn with_supply(self, ac_online: Option<bool>) -> Charge {
+        match self {
+            Charge::Discharging | Charge::Empty if ac_online == Some(true) => Charge::Pending,
+            Charge::Full if ac_online == Some(false) => Charge::Discharging,
+            c => c,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1239,6 +1252,29 @@ mod tests {
 
     fn bat(percent: f32, charge: Charge) -> Battery {
         Battery { percent, charge, time_to_empty: 0, time_to_full: 0 }
+    }
+
+    #[test]
+    fn plugged_in_but_not_charging() {
+        assert_eq!(Charge::Discharging.with_supply(Some(true)), Charge::Pending);
+        assert_eq!(Charge::Empty.with_supply(Some(true)), Charge::Pending);
+        assert_eq!(Charge::Discharging.with_supply(Some(false)), Charge::Discharging);
+        assert_eq!(Charge::Discharging.with_supply(None), Charge::Discharging);
+        assert_eq!(Charge::Charging.with_supply(Some(true)), Charge::Charging);
+        assert_eq!(Charge::Full.with_supply(Some(true)), Charge::Full);
+        assert_eq!(Charge::Full.with_supply(None), Charge::Full);
+        assert_eq!(Charge::Full.with_supply(Some(false)), Charge::Discharging);
+        assert_eq!(Charge::Unknown.with_supply(Some(true)), Charge::Unknown);
+    }
+
+    /// Against the real UPower (on the device): `rtshell-tests --ignored --nocapture live_battery`.
+    #[test]
+    #[ignore]
+    fn live_battery() {
+        zbus::block_on(async {
+            let conn = Connection::system().await.unwrap();
+            println!("{:?}", read::battery(&conn).await);
+        });
     }
 
     #[test]

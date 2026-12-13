@@ -148,10 +148,12 @@ pub fn queue_redraw(state: &mut State) {
 
 fn render(state: &mut State) {
     let decorations = state.decoration_elements();
+    let guest = state.lock_frame_guest();
     let Backend::Winit(d) = &mut state.backend else { return };
     d.redraw_pending = false;
     d.last_frame = Some(Instant::now());
     let output = d.output.clone();
+    let guest_shown = guest.is_some();
     let age = d.backend.buffer_age().unwrap_or(0);
     let clear = state.theme.colors.background.premultiplied();
     let states = {
@@ -159,7 +161,7 @@ fn render(state: &mut State) {
         let present_at = state.frame_clock.next_present(state.clock.now().into());
         let size = output.current_mode().map(|m| m.size).unwrap_or_default();
         let (ui, panel) = render::prepare_ui(&mut state.switch, &mut state.overview, &mut state.overlay, renderer, size, present_at, state.lock.locked);
-        state.lock.frame_queued = state.lock.locked && !panel.is_empty();
+        state.lock.frame_queued = state.lock.locked && (guest_shown || !panel.is_empty());
         state.last_present = present_at;
         let elements = render::output_elements(
             renderer,
@@ -173,6 +175,7 @@ fn render(state: &mut State) {
             state.overview.as_ref(),
             decorations,
             state.lock.locked,
+            guest.as_ref(),
         );
         match d.damage_tracker.render_output(renderer, &mut fb, age, &elements, clear) {
             Ok(r) => Some((r.damage.cloned(), r.states)),
@@ -189,7 +192,7 @@ fn render(state: &mut State) {
         warn!(?err, "submit failed");
     }
     render::update_primary_scanout_output(&state.space, &output, &state.cursor, &states);
-    if !state.lock.locked {
+    if !state.lock.locked || guest_shown {
         render::send_frame_callbacks(&state.space, &output, &state.cursor, state.clock.now(), state.switch.as_ref());
     }
     state.lock_frame_presented();

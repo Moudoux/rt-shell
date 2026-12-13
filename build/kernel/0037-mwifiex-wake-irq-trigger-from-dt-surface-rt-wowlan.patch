@@ -1,0 +1,48 @@
+Subject: [PATCH] wifi: mwifiex: take the wake IRQ trigger from DT; surface-rt: wake on WLAN
+
+mwifiex requested its host-wake interrupt as IRQF_TRIGGER_LOW whatever the device tree says. On the
+Surface RT the line (PU5) is active high and idles low, so it fired as soon as suspend armed it and
+every suspend failed with -EBUSY (worked around by 0033, which removed the interrupt). Pass no trigger
+flag, so the type from the device tree is used, and put the interrupt back. Also tell the firmware to
+signal on its GPIO 16 (from the Windows driver); without marvell,wakeup-pin it never drives the line.
+Applies on top of 0033. notes/26-wake-on-wlan.md.
+
+---
+diff --git a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
+@@ -552,13 +552,13 @@
+ 			reg = <1>;
+ 
+ 			/*
+-			 * No wake interrupt: PU5 is the WLAN host-wake line (ACPI:
+-			 * level, active high, pull-down), but mwifiex requests it as
+-			 * IRQF_TRIGGER_LOW. With the 14.62.17.p215 combo firmware
+-			 * (needed for Bluetooth) the line idles low, so arming it at
+-			 * suspend fires at once and aborts every suspend (-EBUSY).
+-			 * Wake-on-WLAN is not used; power button and lid still wake.
++			 * WLAN host wake. ACPI: PU5, level, active high, pull-down.
++			 * The chip drives it from its GPIO 16, the number hard-coded
++			 * in the Windows driver (mwls97w8arm.sys 14.62.17215.91).
+ 			 */
++			interrupt-parent = <&gpio>;
++			interrupts = <TEGRA_GPIO(U, 5) IRQ_TYPE_LEVEL_HIGH>;
++			marvell,wakeup-pin = <16>;
+ 		};
+ 
+ 		// TODO test SDIO bluetooth binding
+diff --git a/drivers/net/wireless/marvell/mwifiex/main.c b/drivers/net/wireless/marvell/mwifiex/main.c
+--- a/drivers/net/wireless/marvell/mwifiex/main.c
++++ b/drivers/net/wireless/marvell/mwifiex/main.c
+@@ -1652,9 +1652,10 @@
+ 		goto err_exit;
+ 	}
+ 
++	/* The trigger type comes from the device tree: boards differ in polarity */
+ 	ret = devm_request_irq(dev, adapter->irq_wakeup,
+ 			       mwifiex_irq_wakeup_handler,
+-			       IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
++			       IRQF_NO_AUTOEN,
+ 			       "wifi_wake", adapter);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to request irq_wakeup %d (%d)\n",

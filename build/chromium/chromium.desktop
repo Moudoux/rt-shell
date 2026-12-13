@@ -1,0 +1,16 @@
+[Desktop Entry]
+# For the Surface: ~/.local/share/applications/chromium.desktop (the unpacked Debian Chromium has none),
+# so Chromium shows in rtshell's All apps and its window is matched to its tile. Uses the wrapper
+# ~/.local/bin/chromium (GPU flags).
+Type=Application
+Name=Chromium
+GenericName=Web Browser
+Comment=Access the Internet
+Exec=chromium %U
+TryExec=chromium
+Icon=internet-web-browser
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=web;browser;internet;
+StartupWMClass=chromium-browser
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

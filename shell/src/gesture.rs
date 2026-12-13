@@ -51,6 +51,12 @@ pub struct Edges {
 }
 
 impl Edges {
+    /// Only the bottom edge, if it was armed (an app that takes the other edges itself, config
+    /// `input.edge_bottom_only`).
+    pub fn bottom_only(self) -> Edges {
+        Edges { bottom: self.bottom, ..Edges::default() }
+    }
+
     fn has(&self, e: Edge) -> bool {
         match e {
             Edge::Bottom => self.bottom,
@@ -383,6 +389,37 @@ mod tests {
         assert_eq!(r.up(1, ms(100)), Verdict::Swallow);
         assert_eq!(r.up(2, ms(100)), Verdict::Swallow);
         assert_eq!(r.down(3, 600.0, 765.0, ms(200), SIZE, ALL), Verdict::Swallow);
+    }
+
+    #[test]
+    fn bottom_only_passes_the_other_edges() {
+        let only = ALL.bottom_only();
+        assert_eq!(only, Edges { bottom: true, ..Edges::default() });
+        assert_eq!(Edges { left: true, top: true, ..Edges::default() }.bottom_only(), Edges::default());
+        let mut r = Recognizer::default();
+        for (slot, (x, y)) in [(600.0, 3.0), (5.0, 400.0), (1360.0, 400.0)].into_iter().enumerate() {
+            let slot = slot as i32;
+            assert_eq!(r.down(slot, x, y, ms(0), SIZE, only), Verdict::Pass);
+            assert_eq!(r.motion(slot, x + 40.0, y + 40.0, ms(16)), Verdict::Pass);
+            assert_eq!(r.up(slot, ms(32)), Verdict::Pass);
+        }
+        // The bottom edge is still claimed.
+        assert_eq!(r.down(0, 600.0, 765.0, ms(100), SIZE, only), Verdict::Swallow);
+        assert!(matches!(r.motion(0, 600.0, 740.0, ms(116)), Verdict::Begin(_)));
+    }
+
+    #[test]
+    fn bottom_touch_turning_sideways_is_released() {
+        // Up a little (less than the lock distance), then sideways: handed to the app, not locked to Home.
+        let mut r = Recognizer::default();
+        let held = Held { slot: 0, x: 600.0, y: 765.0, time: ms(0) };
+        assert_eq!(r.down(0, 600.0, 765.0, ms(0), SIZE, ALL), Verdict::Swallow);
+        assert_eq!(r.motion(0, 603.0, 759.0, ms(8)), Verdict::Swallow);
+        assert_eq!(r.motion(0, 612.0, 758.0, ms(16)), Verdict::Release(held));
+        // The rest of the drag goes to the app, even straight up.
+        assert_eq!(r.motion(0, 640.0, 600.0, ms(32)), Verdict::Pass);
+        assert_eq!(r.up(0, ms(48)), Verdict::Pass);
+        assert!(!r.active());
     }
 
     #[test]

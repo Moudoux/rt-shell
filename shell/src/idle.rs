@@ -108,7 +108,7 @@ impl IdleState {
 
 impl State {
     fn idle_times(&self) -> Times {
-        Times::from_config(&self.config.idle, self.idle.on_ac == Some(true), self.locked())
+        Times::from_config(&self.config.idle, self.idle.on_ac == Some(true), self.locked() && self.lock_guest().is_none())
     }
 
     /// User input happened. True if it woke a blank screen: the caller then drops the event.
@@ -293,10 +293,11 @@ impl State {
         self.handle_overlay_requests();
     }
 
-    /// An app holds idle off: one of its inhibiting surfaces is shown and the session is not locked.
+    /// An app holds idle off: one of its inhibiting surfaces is shown, and the session is not locked (or the
+    /// app is shown over the lock; then it is the only window shown).
     fn idle_inhibited(&mut self) -> bool {
         self.idle.inhibitors.retain(|s| s.is_alive());
-        if self.locked() || self.idle.inhibitors.is_empty() {
+        if (self.locked() && self.lock_guest().is_none()) || self.idle.inhibitors.is_empty() {
             return false;
         }
         self.idle.inhibitors.iter().any(|s| {
