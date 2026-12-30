@@ -783,7 +783,7 @@ impl Settings {
                             opt(&d.name, NetAct::Pair(d.path.clone()), false, Look::Row { icon, status: status.into() })
                         })
                         .collect();
-                    let label = if found.is_empty() { "Searching for devices… put yours in pairing mode" } else { "Other devices" };
+                    let label = if found.is_empty() { "Searching for devices…" } else { "Other devices" };
                     groups.push(group(label, found));
                 }
             }
