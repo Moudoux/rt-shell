@@ -128,6 +128,9 @@ pub struct Details {
     pub mac: String,
     /// Link speed in Mbit/s (0 = unknown).
     pub mbit: u32,
+    /// The saved connection in use (for `nmcli`), and whether its IPv4 settings are typed in by hand.
+    pub uuid: String,
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

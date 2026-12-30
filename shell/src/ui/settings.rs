@@ -91,6 +91,8 @@ enum NetView {
     Overview,
     Wifi,
     Ethernet,
+    /// The IPv4 form of the wired (true) or Wi-Fi connection.
+    Ip(bool),
 }
 
 impl NetView {
@@ -99,6 +101,7 @@ impl NetView {
             NetView::Overview => "Network",
             NetView::Wifi => "Wi-Fi",
             NetView::Ethernet => "Ethernet",
+            NetView::Ip(_) => "IP settings",
         }
     }
 }
@@ -117,6 +120,67 @@ enum NetAct {
     /// Connect (true) or disconnect a paired device (its object path).
     Device(String, bool),
     Pair(String),
+    /// Automatic (false) or manual addresses in the IP form.
+    IpMethod(bool),
+    IpField(usize),
+    IpSave,
+}
+
+/// The IPv4 form: what is typed, before it is saved.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct IpForm {
+    uuid: String,
+    manual: bool,
+    /// Address with prefix length, gateway, DNS servers.
+    fields: [String; 3],
+    focus: usize,
+}
+
+const IP_FIELDS: [&str; 3] = ["IP address / prefix", "Gateway", "DNS servers"];
+
+impl IpForm {
+    fn new(d: &Details) -> IpForm {
+        IpForm { uuid: d.uuid.clone(), manual: d.manual, fields: [d.address.clone(), d.gateway.clone(), d.dns.join(", ")], focus: 0 }
+    }
+
+    /// The `nmcli connection modify` properties, or what is wrong with the input.
+    fn properties(&self) -> Result<Vec<(&'static str, String)>, &'static str> {
+        let props = |method: &str, address: String, gateway: String, dns: String| {
+            Ok(vec![("ipv4.method", method.into()), ("ipv4.addresses", address), ("ipv4.gateway", gateway), ("ipv4.dns", dns)])
+        };
+        if !self.manual {
+            return props("auto", String::new(), String::new(), String::new());
+        }
+        let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().is_ok();
+        let [address, gateway, dns] = self.fields.each_ref().map(|f| f.trim());
+        if !address.split_once('/').is_some_and(|(a, p)| ip(a) && p.parse::<u8>().is_ok_and(|p| (1..=32).contains(&p))) {
+            return Err("The IP address needs a prefix length, like 192.168.1.20/24.");
+        }
+        if !gateway.is_empty() && !ip(gateway) {
+            return Err("The gateway is not an IP address.");
+        }
+        let servers: Vec<&str> = dns.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+        if !servers.iter().all(|s| ip(s)) {
+            return Err("A DNS server is not an IP address.");
+        }
+        props("manual", address.into(), gateway.into(), servers.join(","))
+    }
+}
+
+/// Change the saved connection and bring it up again. `nmcli` keeps the connection's password, which a
+/// plain D-Bus `Update` would need read back.
+fn apply_ip(uuid: &str, props: &[(&str, String)]) -> Result<(), String> {
+    let run = |args: &[&str]| match std::process::Command::new("nmcli").args(args).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(err) => Err(format!("nmcli: {err}")),
+    };
+    let mut args = vec!["connection", "modify", "uuid", uuid];
+    for (key, value) in props {
+        args.extend([*key, value.as_str()]);
+    }
+    run(&args)?;
+    run(&["--wait", "20", "connection", "up", "uuid", uuid])
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +196,8 @@ enum Look {
     Field,
     /// A connection on the Network overview: a square icon, the label and a status under it.
     Tile { icon: String, status: String },
+    /// A form line: the label, and what is typed at its right.
+    Input(String),
     /// A line of facts (the label is the name), not a button.
     Info(String),
 }
@@ -196,6 +262,9 @@ pub struct Settings {
     ethernet: Option<Ethernet>,
     bluetooth: Option<Bluetooth>,
     view: NetView,
+    ip: IpForm,
+    /// The outcome of an `apply_ip` running on its thread.
+    ip_result: Arc<Mutex<Option<Result<(), String>>>>,
     /// A Bluetooth device search is running for this page.
     discovering: bool,
     /// The expanded network.
@@ -338,6 +407,8 @@ impl Settings {
             bluetooth: None,
             view: NetView::default(),
             discovering: false,
+            ip: IpForm::default(),
+            ip_result: Arc::new(Mutex::new(None)),
             sel: None,
             pw: String::new(),
             dirty: true,
@@ -381,7 +452,14 @@ impl Settings {
 
     /// The password box is on screen (the on-screen keyboard comes up for it).
     pub fn text_field(&self) -> bool {
-        self.open && self.page == Page::Network && self.view == NetView::Wifi && self.password_network().is_some()
+        if !self.open || self.page != Page::Network {
+            return false;
+        }
+        match self.view {
+            NetView::Wifi => self.password_network().is_some(),
+            NetView::Ip(_) => self.ip.manual,
+            _ => false,
+        }
     }
 
     fn send(&self, cmd: Command) {
@@ -481,11 +559,46 @@ impl Settings {
             NetAct::Bluetooth(on) => self.send(Command::SetBluetooth(on)),
             NetAct::Device(path, connect) => self.send(Command::BtConnect(path, connect)),
             NetAct::Pair(path) => self.send(Command::BtPair(path)),
+            NetAct::IpMethod(manual) => self.ip.manual = manual,
+            NetAct::IpField(i) => self.ip.focus = i,
+            NetAct::IpSave => self.save_ip(),
+        }
+    }
+
+    fn details(&self, wired: bool) -> Option<&Details> {
+        if wired { self.ethernet.as_ref()?.details.as_ref() } else { self.wifi.as_ref()?.details.as_ref() }
+    }
+
+    fn save_ip(&mut self) {
+        let props = match self.ip.properties() {
+            Ok(p) => p,
+            Err(wrong) => {
+                self.status = Some(wrong.into());
+                return;
+            }
+        };
+        info!(manual = self.ip.manual, "settings: IP settings");
+        self.status = Some("Saving…".into());
+        let (uuid, slot, ping) = (self.ip.uuid.clone(), self.ip_result.clone(), self.ping.clone());
+        let spawned = std::thread::Builder::new().name("nmcli".into()).spawn(move || {
+            let res = apply_ip(&uuid, &props);
+            if let Err(err) = &res {
+                warn!(%err, "settings: nmcli failed");
+            }
+            *slot.lock().unwrap() = Some(res);
+            ping.ping();
+        });
+        if let Err(err) = spawned {
+            self.status = Some(format!("Could not save: {err}"));
         }
     }
 
     fn show_view(&mut self, view: NetView) {
         self.select(None);
+        self.status = None;
+        if let NetView::Ip(wired) = view {
+            self.ip = self.details(wired).map(IpForm::new).unwrap_or_default();
+        }
         self.view = view;
         if view == NetView::Wifi {
             self.send(Command::WifiScan);
@@ -530,8 +643,20 @@ impl Settings {
             NetView::Overview => return self.overview_groups(),
             NetView::Wifi => self.wifi_groups(&mut groups),
             NetView::Ethernet => {
-                let info = self.ethernet.as_ref().and_then(|e| e.details.as_ref()).map(|d| info_group("Connected", address_facts(d)));
-                groups.push(info.unwrap_or_else(|| group("Not connected", Vec::new())));
+                match self.details(true) {
+                    Some(d) => groups.extend([info_group("Connected", address_facts(d)), ip_button(true)]),
+                    None => groups.push(group("Not connected", Vec::new())),
+                }
+            }
+            NetView::Ip(_) => {
+                let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
+                let method = |label: &str, manual: bool| opt(label, NetAct::IpMethod(manual), self.ip.manual == manual, Look::Text);
+                groups.push(group("IP assignment", vec![method("Automatic (DHCP)", false), method("Manual", true)]));
+                if self.ip.manual {
+                    let rows = IP_FIELDS.iter().enumerate().map(|(i, name)| opt(name, NetAct::IpField(i), self.ip.focus == i, Look::Input(self.ip.fields[i].clone()))).collect();
+                    groups.push(group("IPv4", rows));
+                }
+                groups.push(group("", vec![opt("Save", NetAct::IpSave, false, Look::Text)]));
             }
         }
         groups
@@ -547,6 +672,7 @@ impl Settings {
                 groups.push(group("Wi-Fi", on_off(w.enabled, NetAct::Wifi)));
                 if let Some(info) = connection_info(w) {
                     groups.push(info);
+                    groups.push(ip_button(false));
                 }
                 // The expanded network comes first: the on-screen keyboard covers the bottom of the page.
                 if let Some(n) = self.selected_network() {
@@ -580,7 +706,7 @@ impl Settings {
                     // Nothing scrolls: as many networks as fit under the groups above.
                     let t = &self.theme.settings;
                     let row = t.chip_height + t.chip_gap;
-                    let above = if self.sel.is_some() { 5.0 } else { 3.0 };
+                    let above = if self.sel.is_some() { 5.0 } else { 3.0 } + if w.details.is_some() { 1.0 } else { 0.0 };
                     let info = connection_info(w).map_or(0.0, |g| g.opts.len() as f32 * (t.label_size * 1.5 + t.chip_gap) + 2.0 * t.gap);
                     let fit = (((self.h - 2.0 * t.padding - above * row - info - 2.0 * t.gap) / row).floor() as usize).max(3);
                     let rows: Vec<Opt> = w
@@ -940,7 +1066,7 @@ impl Settings {
                 Look::Text => t.chip_min_width,
                 Look::Swatch(_) => t.swatch + 2.0 * t.ring,
                 Look::Thumb(_) => t.thumb as f32 + 2.0 * t.ring,
-                Look::Row { .. } | Look::Tile { .. } | Look::Field | Look::Info(_) => content_w,
+                Look::Row { .. } | Look::Tile { .. } | Look::Field | Look::Input(_) | Look::Info(_) => content_w,
             };
             let columns = (((content_w + t.chip_gap) / (cell + t.chip_gap)).floor() as usize).max(1);
             let grid = tree.add(col, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Grid { columns, gap: t.chip_gap }));
@@ -984,6 +1110,17 @@ impl Settings {
                         let lines = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Column { gap: t.label_gap * 0.5 }).clip());
                         tree.add(lines, Node::new().paint(text(&o.label, t.label_size, theme.font.weight_body, t.text.premultiplied())));
                         tree.add(lines, Node::new().paint(text(status, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
+                        n
+                    }
+                    Look::Input(value) => {
+                        let ring = if o.selected { selected } else { [0.0; 4] };
+                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).layout(Layout::Row { gap: t.label_gap }).hit());
+                        let key = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width * 1.6), Size::Fill(1.0)));
+                        tree.add(key, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
+                        // A two-pixel accent frame marks the line being typed into.
+                        let frame = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(2.0).paint(Paint::Rect { color: ring, radius: t.chip_radius }));
+                        let inner = tree.add(frame, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(t.label_gap).paint(Paint::Rect { color: t.fill.premultiplied(), radius: t.chip_radius }).clip());
+                        tree.add(inner, Node::new().align(Align::Start, Align::Center).paint(text(value, t.label_size, theme.font.weight_body, t.text.premultiplied())));
                         n
                     }
                     Look::Info(value) => {
@@ -1082,7 +1219,11 @@ impl Settings {
     /// The back arrow: out of a connection's view first, then out of Settings.
     fn back(&mut self) {
         if self.page == Page::Network && self.view != NetView::Overview {
-            self.show_view(NetView::Overview);
+            self.show_view(match self.view {
+                NetView::Ip(true) => NetView::Ethernet,
+                NetView::Ip(false) => NetView::Wifi,
+                _ => NetView::Overview,
+            });
             self.dirty = true;
         } else {
             self.set_open(false);
@@ -1101,6 +1242,7 @@ impl Settings {
             Hit::Opt(gi, oi) => {
                 let Some(opt) = self.groups.get(gi).and_then(|g| g.opts.get(oi)).cloned() else { return };
                 // Tapping the expanded network closes it; other selected choices do nothing.
+                // (The IP form's chips and lines are choices too: repeating one changes nothing.)
                 if opt.selected && !matches!(opt.act, Act::Net(NetAct::Select(_))) {
                     return;
                 }
@@ -1173,6 +1315,11 @@ impl Settings {
 }
 
 const RESTART_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The button under a connection's facts that opens its IP form.
+fn ip_button(wired: bool) -> Group {
+    Group { label: String::new(), opts: vec![Opt { label: "Edit IP settings".into(), act: Act::Net(NetAct::View(NetView::Ip(wired))), selected: false, look: Look::Text }] }
+}
 
 /// Lines of facts as a group; empty ones are left out.
 fn info_group(label: &str, facts: Vec<(&str, String)>) -> Group {
@@ -1333,7 +1480,31 @@ impl Scene for Settings {
         if !self.open {
             return false;
         }
-        if self.text_field() {
+        if self.text_field() && matches!(self.view, NetView::Ip(_)) {
+            let field = &mut self.ip.fields[self.ip.focus];
+            let used = match key.sym {
+                k::KEY_BackSpace => {
+                    field.pop();
+                    true
+                }
+                k::KEY_Tab | k::KEY_Return | k::KEY_KP_Enter => {
+                    self.ip.focus = (self.ip.focus + 1) % IP_FIELDS.len();
+                    true
+                }
+                _ => match key.text.as_deref().filter(|t| !key.ctrl && !key.alt && t.chars().all(|c| c.is_ascii_digit() || "./, ".contains(c))) {
+                    Some(t) if field.len() < 63 => {
+                        field.push_str(t);
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            if used {
+                self.dirty = true;
+                return true;
+            }
+        }
+        if self.text_field() && self.view == NetView::Wifi {
             if matches!(key.sym, k::KEY_Return | k::KEY_KP_Enter) {
                 self.connect();
                 self.dirty = true;
@@ -1364,6 +1535,14 @@ impl Scene for Settings {
                 self.dirty = true;
                 return true;
             }
+        }
+        if let Some(res) = self.ip_result.lock().unwrap().take() {
+            self.status = Some(match res {
+                Ok(()) => "Saved.".into(),
+                Err(err) => format!("Could not save: {err}"),
+            });
+            self.dirty = true;
+            return self.open;
         }
         if self.scanning && self.apps.lock().unwrap().is_some() {
             self.scanning = false;
@@ -1456,6 +1635,18 @@ mod tests {
         assert_eq!(found.opts[0].act, Act::Net(NetAct::Pair("/dev/mouse".into())));
         s.set_open(false);
         assert!(!s.discovering);
+    }
+
+    #[test]
+    fn ip_form_checks_what_is_typed() {
+        let mut form = IpForm { manual: true, fields: ["10.0.0.5/24".into(), "10.0.0.1".into(), "10.0.0.1, 1.1.1.1".into()], ..IpForm::default() };
+        assert_eq!(form.properties().unwrap()[3], ("ipv4.dns", "10.0.0.1,1.1.1.1".to_string()));
+        for bad in ["10.0.0.5", "10.0.0.5/33", "10.0.0/24"] {
+            form.fields[0] = bad.into();
+            assert!(form.properties().is_err(), "{bad}");
+        }
+        form.manual = false;
+        assert_eq!(form.properties().unwrap()[0], ("ipv4.method", "auto".to_string()));
     }
 
     #[test]

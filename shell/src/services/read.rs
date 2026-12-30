@@ -4,7 +4,7 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use tracing::debug;
-use zbus::{Connection, OwnedObjectPath, Variant};
+use zbus::{Connection, Proxy, OwnedObjectPath, Variant};
 
 use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, Details, Ethernet, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
 
@@ -266,6 +266,7 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
                 let mut d = ip4(conn, ip.as_str()).await;
                 d.mac = wl.get_property::<String>("HwAddress").await.unwrap_or_default();
                 d.mbit = wl.get_property::<u32>("Bitrate").await.unwrap_or(0) / 1000;
+                (d.uuid, d.manual) = profile(conn, &dev).await;
                 w.details = Some(d);
             }
         }
@@ -304,11 +305,25 @@ pub async fn ethernet(conn: &Connection) -> (Option<Ethernet>, Vec<String>) {
                 details.mac = wired.get_property::<String>("HwAddress").await.unwrap_or_default();
                 details.mbit = wired.get_property::<u32>("Speed").await.unwrap_or(0);
             }
+            (details.uuid, details.manual) = profile(conn, &dev).await;
             e.details = Some(details);
         }
         return (Some(e), paths);
     }
     (None, paths)
+}
+
+/// The device's saved connection: its UUID, and whether IPv4 is set by hand.
+async fn profile(conn: &Connection, dev: &Proxy<'_>) -> (String, bool) {
+    let none = (String::new(), false);
+    let Ok(active) = dev.get_property::<OwnedObjectPath>("ActiveConnection").await else { return none };
+    let Ok(a) = proxy(conn, NM, active.as_str(), "org.freedesktop.NetworkManager.Connection.Active").await else { return none };
+    let uuid = a.get_property::<String>("Uuid").await.unwrap_or_default();
+    let Ok(path) = a.get_property::<OwnedObjectPath>("Connection").await else { return (uuid, false) };
+    let Ok(c) = proxy(conn, NM, path.as_str(), "org.freedesktop.NetworkManager.Settings.Connection").await else { return (uuid, false) };
+    let settings = c.call::<_, _, HashMap<String, Props>>("GetSettings", &()).await.unwrap_or_default();
+    let manual = settings.get("ipv4").and_then(|s| s.get("method")).and_then(|v| v.downcast_ref::<String>().ok()).is_some_and(|m| m == "manual");
+    (uuid, manual)
 }
 
 /// The addresses of an NM IP4Config object.
