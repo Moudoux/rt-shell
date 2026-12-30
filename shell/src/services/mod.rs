@@ -529,12 +529,17 @@ const NET_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long after a scan request (Networks page opened) every NM signal re-reads at once.
 const NET_LIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Signals that may wait while the loop is busy (see `signals`).
+const SIGNAL_QUEUE: usize = 4096;
+
 /// Give up on a join that neither connects nor fails within this.
 const JOIN_TIMEOUT_S: u64 = 60;
 
 async fn signals(conn: &Connection, svc: Svc, sender: &'static str, interface: &'static str) -> zbus::Result<BoxStream<'static, Ev>> {
     let rule = MatchRule::builder().msg_type(MsgType::Signal).sender(sender).interface(interface).build()?;
-    let stream = MessageStream::for_match_rule(rule, conn, None).await?;
+    // A full queue stops the connection's reader, and then no method reply arrives either: the loop would hang
+    // in a refresh while a reconnect or a device search floods it with signals. The default holds only 64.
+    let stream = MessageStream::for_match_rule(rule, conn, Some(SIGNAL_QUEUE)).await?;
     Ok(stream
         .map(move |m| {
             let path = m.ok().and_then(|m| m.header().path().map(|p| p.to_string()));
