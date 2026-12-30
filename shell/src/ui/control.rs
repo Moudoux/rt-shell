@@ -52,7 +52,7 @@ const BT_PENDING: Duration = Duration::from_secs(45);
 /// Ask for a new Wi-Fi scan this often while the Networks page is open.
 const SCAN_EVERY: Duration = Duration::from_secs(30);
 /// WPA2 passphrases are 8-63 characters.
-const PSK_MIN: usize = 8;
+pub(super) const PSK_MIN: usize = 8;
 const PSK_MAX_BYTES: usize = 63;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +364,7 @@ fn duration_text(secs: i64) -> String {
 }
 
 /// Overwrite a password in place, then empty it.
-fn wipe(s: &mut String) {
+pub(super) fn wipe(s: &mut String) {
     // SAFETY: zero bytes keep the String valid UTF-8.
     unsafe { s.as_bytes_mut() }.fill(0);
     s.clear();
@@ -387,8 +387,35 @@ fn bt_icon(icon: &str) -> String {
 }
 
 /// A network that needs a password typed before it can be joined.
-fn needs_password(n: &Network) -> bool {
+pub(super) fn needs_password(n: &Network) -> bool {
     n.security == Security::Psk && !n.saved && !n.active
+}
+
+/// Apply a key to a Wi-Fi password buffer. False if the key is not one that edits it.
+pub(super) fn edit_password(pw: &mut String, key: &KeyEvent) -> bool {
+    match key.sym {
+        k::KEY_BackSpace => {
+            if let Some(c) = pw.pop() {
+                // pop() leaves the character's bytes in the spare capacity: zero them.
+                // SAFETY: writes only initialised zeros into spare capacity, length unchanged.
+                unsafe { pw.as_mut_vec() }.spare_capacity_mut()[..c.len_utf8()].fill(std::mem::MaybeUninit::new(0));
+            }
+        }
+        _ => match key.text.as_deref() {
+            Some(t) if !key.ctrl && !key.alt => {
+                if pw.capacity() < PSK_MAX_BYTES + 4 {
+                    // Room for the longest passphrase up front, so the buffer is never reallocated (a
+                    // reallocation would leave a copy behind that `wipe` cannot reach).
+                    pw.reserve_exact(PSK_MAX_BYTES + 4);
+                }
+                if pw.len() + t.len() <= PSK_MAX_BYTES {
+                    pw.push_str(t);
+                }
+            }
+            _ => return false,
+        },
+    }
+    true
 }
 
 /// A list row (icon, name, status under it; `chevron` adds a "go on" arrow at the right end).
@@ -2075,30 +2102,11 @@ impl ControlCenter {
     /// Typing into the password box of the expanded network.
     fn type_password(&mut self, key: &KeyEvent) -> bool {
         let Some(i) = self.net_rows.iter().position(|r| r.field.is_some()) else { return false };
-        match key.sym {
-            k::KEY_BackSpace => {
-                if let Some(c) = self.pw.pop() {
-                    // pop() leaves the character's bytes in the spare capacity: zero them.
-                    // SAFETY: writes only initialised zeros into spare capacity, length unchanged.
-                    unsafe { self.pw.as_mut_vec() }.spare_capacity_mut()[..c.len_utf8()].fill(std::mem::MaybeUninit::new(0));
-                }
-            }
-            k::KEY_Return | k::KEY_KP_Enter => self.connect(i),
-            _ => match key.text.as_deref() {
-                Some(t) if !key.ctrl && !key.alt => {
-                    if self.pw.capacity() < PSK_MAX_BYTES + 4 {
-                        // Room for the longest passphrase up front, so the buffer is never reallocated (a
-                        // reallocation would leave a copy behind that `wipe` cannot reach).
-                        self.pw.reserve_exact(PSK_MAX_BYTES + 4);
-                    }
-                    if self.pw.len() + t.len() <= PSK_MAX_BYTES {
-                        self.pw.push_str(t);
-                    }
-                }
-                _ => return false,
-            },
+        if matches!(key.sym, k::KEY_Return | k::KEY_KP_Enter) {
+            self.connect(i);
+            return true;
         }
-        true
+        edit_password(&mut self.pw, key)
     }
 
     /// Drop optimistic states the service has confirmed or that timed out.

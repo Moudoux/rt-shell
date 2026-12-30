@@ -217,6 +217,8 @@ enum OskTarget {
     Lock,
     /// The Control Center's text field (Wi-Fi password).
     Panel,
+    /// The Settings app's Wi-Fi password box.
+    Settings,
     /// Home's text field (All apps search, group names).
     Home,
     /// The focused app (`Request::OskKey`).
@@ -400,6 +402,9 @@ impl<S: Scene> ShellUi<S> {
     }
 
     pub fn with_services(mut self, services: Services) -> Self {
+        if let Some(l) = self.settings.as_mut() {
+            l.s.set_services(services.clone());
+        }
         self.services = Some(services);
         self
     }
@@ -552,6 +557,9 @@ impl<S: Scene> ShellUi<S> {
         if self.panel.as_ref().is_some_and(|p| p.cc.takes_input() && p.cc.text_field()) {
             return Some((OskTarget::Panel, TextPurpose::Password));
         }
+        if self.settings.as_ref().is_some_and(|l| l.s.text_field()) {
+            return Some((OskTarget::Settings, TextPurpose::Password));
+        }
         if self.scene.visible() && self.scene.text_field() {
             return Some((OskTarget::Home, TextPurpose::Text));
         }
@@ -633,6 +641,12 @@ impl<S: Scene> ShellUi<S> {
                     if let Some(p) = self.panel.as_mut() {
                         p.cc.key(&key);
                         p.animating = true;
+                    }
+                }
+                Some(OskTarget::Settings) => {
+                    if let Some(l) = self.settings.as_mut() {
+                        l.s.key(&key);
+                        l.animating = true;
                     }
                 }
                 Some(OskTarget::Home) => {

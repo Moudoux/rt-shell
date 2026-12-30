@@ -6,7 +6,8 @@
 //! Each page is a list of groups, each a label and a row (or grid) of choices. A choice writes config.toml
 //! through `config::edit` (comments kept) and then sends `Request::ConfigChanged` so the core applies it;
 //! theme, accent and wallpaper reach the UI through the existing config watcher. The default browser goes
-//! through `xdg-mime` (`~/.config/mimeapps.list`). Nothing here reads or shows secrets.
+//! through `xdg-mime` (`~/.config/mimeapps.list`). The Network page talks to the services thread instead
+//! (`services::Command`); a typed Wi-Fi password is shown as bullets, goes to NetworkManager once and is wiped.
 
 use std::{
     path::{Path, PathBuf},
@@ -17,7 +18,11 @@ use std::{
 use smithay::{input::keyboard::keysyms as k, reexports::calloop::ping::Ping};
 use tracing::{info, warn};
 
-use super::{Align, Layout, Node, NodeId, Paint, Size, Tree, shell::Scene};
+use super::{
+    Align, Layout, Node, NodeId, Paint, Size, Tree,
+    control::{PSK_MIN, edit_password, needs_password, signal_icon, wipe},
+    shell::Scene,
+};
 use crate::{
     apps::desktop::DesktopApp,
     config::{
@@ -26,6 +31,7 @@ use crate::{
     },
     overlay::{CANCEL_ALL, KeyEvent, Phase, PointerEvent, Request},
     render::{batch::Rgba, text::TextStyle},
+    services::{Bluetooth, Command, JoinState, Link, Network, Secret, Security, Services, Wifi},
     theme::{Color, Theme},
 };
 
@@ -38,6 +44,7 @@ const MAX_LOCK_WALLPAPERS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Network,
     Personalize,
     Lock,
     Keyboard,
@@ -47,11 +54,12 @@ pub enum Page {
     About,
 }
 
-const PAGES: [Page; 7] = [Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
+const PAGES: [Page; 8] = [Page::Network, Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
 
 impl Page {
     fn title(self) -> &'static str {
         match self {
+            Page::Network => "Network",
             Page::Personalize => "Personalize",
             Page::Lock => "Lock screen",
             Page::Keyboard => "Keyboard",
@@ -71,6 +79,21 @@ enum Act {
     Browser(String),
     /// Restart rtshell (a second tap confirms: open apps close).
     Restart,
+    Net(NetAct),
+}
+
+/// What a choice on the Network page does.
+#[derive(Debug, Clone, PartialEq)]
+enum NetAct {
+    Wifi(bool),
+    /// Expand a network (or close it again).
+    Select(String),
+    Connect,
+    Disconnect,
+    Forget(String),
+    Bluetooth(bool),
+    /// Connect (true) or disconnect a paired device (its object path).
+    Device(String, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +103,10 @@ enum Look {
     Swatch(Option<Color>),
     /// A wallpaper thumbnail (None = no image: the theme gradient).
     Thumb(Option<PathBuf>),
+    /// A full-width list row: icon, label, status at the right.
+    Row { icon: String, status: String },
+    /// The password box (the label is what it shows).
+    Field,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +162,17 @@ pub struct Settings {
     apps: Arc<Mutex<Option<AppScan>>>,
     scanning: bool,
     ping: Ping,
+    services: Option<Services>,
+    /// The services snapshot the Network page was built from.
+    generation: u64,
+    wifi: Option<Wifi>,
+    bluetooth: Option<Bluetooth>,
+    /// The expanded network.
+    sel: Option<String>,
+    /// The password being typed for `sel` (never logged or drawn; wiped when dropped from here).
+    pw: String,
+    /// First group of the Network page's right-hand column (0 = one column).
+    split: usize,
     /// Rebuild the tree before the next frame.
     dirty: bool,
 }
@@ -264,6 +302,13 @@ impl Settings {
             apps: Arc::new(Mutex::new(None)),
             scanning: false,
             ping,
+            services: None,
+            generation: 0,
+            wifi: None,
+            bluetooth: None,
+            sel: None,
+            pw: String::new(),
+            split: 0,
             dirty: true,
         };
         s.build();
@@ -281,6 +326,8 @@ impl Settings {
             self.config = Config::load_quiet(self.config_path.clone());
             self.status = None;
             self.show_page(self.page);
+        } else {
+            self.select(None);
         }
         self.touch = None;
     }
@@ -294,8 +341,210 @@ impl Settings {
         self.open || self.o > 0.0
     }
 
+    /// System services for the Network page.
+    pub fn set_services(&mut self, services: Services) {
+        self.services = Some(services);
+    }
+
+    /// The password box is on screen (the on-screen keyboard comes up for it).
+    pub fn text_field(&self) -> bool {
+        self.open && self.page == Page::Network && self.password_network().is_some()
+    }
+
+    fn send(&self, cmd: Command) {
+        if let Some(s) = &self.services {
+            s.send(cmd);
+        }
+    }
+
+    fn read_services(&mut self) {
+        let Some(s) = &self.services else { return };
+        let (generation, sys) = s.snapshot();
+        let was_on = self.wifi.as_ref().is_some_and(|w| w.enabled);
+        self.generation = generation;
+        self.wifi = sys.wifi;
+        self.bluetooth = sys.bluetooth;
+        if !was_on && self.wifi.as_ref().is_some_and(|w| w.enabled) && self.page == Page::Network {
+            self.send(Command::WifiScan);
+        }
+    }
+
+    fn selected_network(&self) -> Option<&Network> {
+        let w = self.wifi.as_ref()?;
+        if !w.enabled {
+            return None;
+        }
+        w.networks.iter().find(|n| Some(&n.ssid) == self.sel.as_ref())
+    }
+
+    fn joining(&self, ssid: &str) -> Option<JoinState> {
+        self.wifi.as_ref()?.join.as_ref().filter(|j| j.ssid == ssid).map(|j| j.state)
+    }
+
+    fn connecting(&self, n: &Network) -> bool {
+        self.joining(&n.ssid) == Some(JoinState::Connecting) || (n.active && self.wifi.as_ref().is_some_and(|w| w.link == Link::Connecting))
+    }
+
+    /// The expanded network, if it is waiting for a password.
+    fn password_network(&self) -> Option<&Network> {
+        self.selected_network().filter(|n| needs_password(n) && !self.connecting(n))
+    }
+
+    /// Expand a network (or none); any password typed so far is wiped.
+    fn select(&mut self, ssid: Option<String>) {
+        wipe(&mut self.pw);
+        self.sel = ssid;
+    }
+
+    /// The Connect button (or Return in the password box).
+    fn connect(&mut self) {
+        let Some(n) = self.selected_network().cloned() else { return };
+        if n.security == Security::Unsupported {
+            return;
+        }
+        let psk = if needs_password(&n) {
+            if self.pw.len() < PSK_MIN {
+                return;
+            }
+            // Moves the buffer: no copy of the password stays here.
+            Some(Secret::new(std::mem::take(&mut self.pw)))
+        } else {
+            None
+        };
+        info!(ssid = %n.ssid, new = psk.is_some(), "settings: connect");
+        self.send(Command::WifiConnect { ssid: n.ssid, psk });
+    }
+
+    fn net_act(&mut self, act: NetAct) {
+        match act {
+            NetAct::Wifi(on) => {
+                self.select(None);
+                self.send(Command::SetWifi(on));
+            }
+            NetAct::Select(ssid) => {
+                let next = (self.sel.as_ref() != Some(&ssid)).then_some(ssid);
+                self.select(next);
+            }
+            NetAct::Connect => self.connect(),
+            NetAct::Disconnect => self.send(Command::WifiDisconnect),
+            NetAct::Forget(ssid) => {
+                info!(%ssid, "settings: forget network");
+                self.select(None);
+                self.send(Command::WifiForget(ssid));
+            }
+            NetAct::Bluetooth(on) => self.send(Command::SetBluetooth(on)),
+            NetAct::Device(path, connect) => self.send(Command::BtConnect(path, connect)),
+        }
+    }
+
+    /// The Network page's groups: Wi-Fi, then (from the returned index) Bluetooth.
+    fn network_groups(&self) -> (Vec<Group>, usize) {
+        let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
+        let on_off = |on: bool, act: fn(bool) -> NetAct| vec![opt("On", act(true), on, Look::Text), opt("Off", act(false), !on, Look::Text)];
+        let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
+        let mut groups = Vec::new();
+        match &self.wifi {
+            None => groups.push(group("Wi-Fi is not available", Vec::new())),
+            Some(w) => {
+                groups.push(group("Wi-Fi", on_off(w.enabled, NetAct::Wifi)));
+                // The expanded network comes first: the on-screen keyboard covers the bottom of the page.
+                if let Some(n) = self.selected_network() {
+                    let connecting = self.connecting(n);
+                    let connected = n.active && w.link == Link::Connected;
+                    let label = match self.joining(&n.ssid) {
+                        _ if connecting => format!("{}: connecting…", n.ssid),
+                        Some(JoinState::WrongPassword) => format!("{}: that didn't work. Check the password and try again.", n.ssid),
+                        Some(JoinState::Failed) => format!("{}: couldn't connect to this network.", n.ssid),
+                        _ if n.security == Security::Unsupported => format!("{}: not supported (WPA3, Enterprise or WEP)", n.ssid),
+                        _ => n.ssid.clone(),
+                    };
+                    let mut opts = Vec::new();
+                    if !connecting && n.security != Security::Unsupported {
+                        if needs_password(n) {
+                            let shown = if self.pw.is_empty() { "Network security key".to_string() } else { "•".repeat(self.pw.chars().count()) };
+                            opts.push(opt(&shown, NetAct::Connect, false, Look::Field));
+                        }
+                        opts.push(if connected {
+                            opt("Disconnect", NetAct::Disconnect, false, Look::Text)
+                        } else {
+                            opt("Connect", NetAct::Connect, false, Look::Text)
+                        });
+                        if n.saved {
+                            opts.push(opt("Forget", NetAct::Forget(n.ssid.clone()), false, Look::Text));
+                        }
+                    }
+                    groups.push(group(&label, opts));
+                }
+                if w.enabled {
+                    // Nothing scrolls: as many networks as fit under the groups above.
+                    let t = &self.theme.settings;
+                    let row = t.chip_height + t.chip_gap;
+                    let above = if self.sel.is_some() { 5.0 } else { 3.0 };
+                    let fit = (((self.h - 2.0 * t.padding - above * row - 2.0 * t.gap) / row).floor() as usize).max(3);
+                    let rows: Vec<Opt> = w
+                        .networks
+                        .iter()
+                        .take(fit)
+                        .map(|n| {
+                            let status = if self.connecting(n) {
+                                "Connecting…"
+                            } else if n.active && w.link == Link::Connected {
+                                "Connected"
+                            } else {
+                                match n.security {
+                                    Security::Unsupported => "Not supported",
+                                    _ if n.saved => "Saved",
+                                    Security::Psk => "Secured",
+                                    Security::Open => "Open",
+                                }
+                            };
+                            let look = Look::Row { icon: signal_icon(n.strength).into(), status: status.into() };
+                            opt(&n.ssid, NetAct::Select(n.ssid.clone()), self.sel.as_ref() == Some(&n.ssid), look)
+                        })
+                        .collect();
+                    let label = if rows.is_empty() { "Looking for networks…" } else { "Networks" };
+                    groups.push(group(label, rows));
+                }
+            }
+        }
+        let split = groups.len();
+        match &self.bluetooth {
+            None => groups.push(group("Bluetooth is not available", Vec::new())),
+            Some(b) => {
+                groups.push(group("Bluetooth", on_off(b.powered, NetAct::Bluetooth)));
+                if b.powered {
+                    let rows: Vec<Opt> = b
+                        .devices
+                        .iter()
+                        .map(|d| {
+                            let status = if b.failed.as_ref() == Some(&d.path) {
+                                "Failed"
+                            } else if d.connected {
+                                "Connected"
+                            } else {
+                                "Paired"
+                            };
+                            let icon = if d.icon.is_empty() { "network-bluetooth".to_string() } else { d.icon.clone() };
+                            opt(&d.name, NetAct::Device(d.path.clone(), !d.connected), false, Look::Row { icon, status: status.into() })
+                        })
+                        .collect();
+                    let label = if rows.is_empty() { "No paired devices" } else { "Paired devices (tap to connect or disconnect)" };
+                    groups.push(group(label, rows));
+                }
+            }
+        }
+        (groups, split)
+    }
+
     fn show_page(&mut self, page: Page) {
+        if page != self.page {
+            self.select(None);
+        }
         self.page = page;
+        if page == Page::Network {
+            self.read_services();
+            self.send(Command::WifiScan);
+        }
         if page == Page::Apps && !self.scanning {
             self.scan_apps();
         }
@@ -366,6 +615,8 @@ impl Settings {
             vec![text_opt("On", cfg(vec![edit::edit(key, Val::Bool(true))]), on), text_opt("Off", cfg(vec![edit::edit(key, Val::Bool(false))]), !on)]
         };
         match self.page {
+            // Built by `network_groups` (two columns).
+            Page::Network => Vec::new(),
             Page::Personalize => {
                 // Every theme found (built-in + theme files); one made for another layout switches the style
                 // too, which takes effect at the next sign-in (Scenes are chosen at start).
@@ -494,7 +745,10 @@ impl Settings {
     /// Rebuild the whole tree (pages are small: a rebuild is cheaper than tracking changes).
     fn build(&mut self) {
         self.dirty = false;
-        self.groups = self.page_groups();
+        (self.groups, self.split) = match self.page {
+            Page::Network => self.network_groups(),
+            _ => (self.page_groups(), 0),
+        };
         let theme = &self.theme;
         let t = &theme.settings;
         let mut tree = Tree::new(Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).paint(Paint::Rect { color: t.fill.premultiplied(), radius: 0.0 }).hit());
@@ -539,8 +793,15 @@ impl Settings {
         // The accent of the configured theme without the user's override ("theme default" swatch), read once.
         let has_default_swatch = self.groups.iter().any(|g| g.opts.iter().any(|o| o.look == Look::Swatch(None)));
         let theme_accent = has_default_swatch.then(|| Theme::load(&self.config.theme).colors.accent);
+        // The Network page: Wi-Fi beside Bluetooth when there is room, else one under the other.
+        let columns_of = (self.split > 0 && content_w >= 600.0).then(|| {
+            let both = tree.add(content, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Row { gap: t.padding }));
+            [(); 2].map(|()| tree.add(both, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Column { gap: t.gap })))
+        });
+        let column_w = if columns_of.is_some() { (content_w - t.padding) / 2.0 } else { content_w };
         for (gi, g) in self.groups.iter().enumerate() {
-            let col = tree.add(content, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Column { gap: t.label_gap }));
+            let parent = columns_of.map_or(content, |c| c[(gi >= self.split) as usize]);
+            let col = tree.add(parent, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Column { gap: t.label_gap }));
             tree.add(col, Node::new().paint(text(&g.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
             if g.opts.is_empty() {
                 continue;
@@ -549,8 +810,9 @@ impl Settings {
                 Look::Text => t.chip_min_width,
                 Look::Swatch(_) => t.swatch + 2.0 * t.ring,
                 Look::Thumb(_) => t.thumb as f32 + 2.0 * t.ring,
+                Look::Row { .. } | Look::Field => column_w,
             };
-            let columns = (((content_w + t.chip_gap) / (cell + t.chip_gap)).floor() as usize).max(1);
+            let columns = (((column_w + t.chip_gap) / (cell + t.chip_gap)).floor() as usize).max(1);
             let grid = tree.add(col, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Grid { columns, gap: t.chip_gap }));
             for (oi, o) in g.opts.iter().enumerate() {
                 let node = match &o.look {
@@ -561,6 +823,40 @@ impl Settings {
                             Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).paint(Paint::Rect { color: fill, radius: t.chip_radius }).clip().hit(),
                         );
                         tree.add(n, Node::new().align(Align::Center, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, fg)));
+                        n
+                    }
+                    Look::Row { icon, status } => {
+                        let (fill, fg) = if o.selected { (selected, t.chip_selected_text.premultiplied()) } else { (t.chip_fill.premultiplied(), t.chip_text.premultiplied()) };
+                        let n = tree.add(
+                            grid,
+                            Node::new()
+                                .size(Size::Fill(1.0), Size::Fixed(t.chip_height))
+                                .layout(Layout::Row { gap: t.label_gap })
+                                .padding(t.label_gap)
+                                .paint(Paint::Rect { color: fill, radius: t.chip_radius })
+                                .clip()
+                                .hit(),
+                        );
+                        let side = t.chip_height - 2.0 * t.label_gap;
+                        let ic = tree.add(n, Node::new().size(Size::Fixed(side), Size::Fill(1.0)));
+                        tree.add(ic, Node::new().align(Align::Center, Align::Center).paint(Paint::Icon { name: icon.clone(), size: side as u32 }));
+                        let name = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).clip());
+                        tree.add(name, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, fg)));
+                        let end = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width), Size::Fill(1.0)));
+                        tree.add(end, Node::new().align(Align::End, Align::Center).paint(text(status, t.label_size, theme.font.weight_body, fg)));
+                        n
+                    }
+                    Look::Field => {
+                        let n = tree.add(
+                            grid,
+                            Node::new()
+                                .size(Size::Fill(1.0), Size::Fixed(t.chip_height))
+                                .padding(t.label_gap)
+                                .paint(Paint::Rect { color: t.chip_fill.premultiplied(), radius: t.chip_radius })
+                                .clip()
+                                .hit(),
+                        );
+                        tree.add(n, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.chip_text.premultiplied())));
                         n
                     }
                     Look::Swatch(c) => {
@@ -602,7 +898,10 @@ impl Settings {
                         n
                     }
                 };
-                hits.push((node, Hit::Opt(gi, oi)));
+                // The password box only shows the typing: Connect (or Return) sends it.
+                if o.look != Look::Field {
+                    hits.push((node, Hit::Opt(gi, oi)));
+                }
             }
         }
         if self.page == Page::About {
@@ -634,7 +933,8 @@ impl Settings {
             }
             Hit::Opt(gi, oi) => {
                 let Some(opt) = self.groups.get(gi).and_then(|g| g.opts.get(oi)).cloned() else { return };
-                if opt.selected {
+                // Tapping the expanded network closes it; other selected choices do nothing.
+                if opt.selected && !matches!(opt.act, Act::Net(NetAct::Select(_))) {
                     return;
                 }
                 self.choose(opt);
@@ -645,6 +945,7 @@ impl Settings {
 
     fn choose(&mut self, opt: Opt) {
         match opt.act {
+            Act::Net(act) => self.net_act(act),
             Act::Config(edits) => {
                 let Some(path) = self.config_path.clone().or_else(crate::config::default_path) else {
                     self.status = Some("No config folder (HOME is not set).".into());
@@ -834,6 +1135,17 @@ impl Scene for Settings {
         if !self.open {
             return false;
         }
+        if self.text_field() {
+            if matches!(key.sym, k::KEY_Return | k::KEY_KP_Enter) {
+                self.connect();
+                self.dirty = true;
+                return true;
+            }
+            if edit_password(&mut self.pw, key) {
+                self.dirty = true;
+                return true;
+            }
+        }
         match key.sym {
             k::KEY_Escape => self.set_open(false),
             k::KEY_Up | k::KEY_Down => {
@@ -847,6 +1159,14 @@ impl Scene for Settings {
     }
 
     fn poll(&mut self) -> bool {
+        if self.open && self.page == Page::Network && self.services.as_ref().is_some_and(|s| s.generation() != self.generation) {
+            let before = (self.wifi.clone(), self.bluetooth.clone());
+            self.read_services();
+            if before != (self.wifi.clone(), self.bluetooth.clone()) {
+                self.dirty = true;
+                return true;
+            }
+        }
         if self.scanning && self.apps.lock().unwrap().is_some() {
             self.scanning = false;
             if self.page == Page::Apps {
@@ -890,5 +1210,41 @@ mod tests {
         assert_eq!(dim_for(0.0), 0.0);
         assert_eq!(dim_for(60.0), 40.0);
         assert_eq!(dim_for(300.0), 270.0);
+    }
+
+    fn network_page(networks: Vec<Network>) -> Settings {
+        let (ping, _source) = smithay::reexports::calloop::ping::make_ping().unwrap();
+        let mut s = Settings::new(&Theme::load("dark"), Some("/nonexistent/config.toml".into()), ping);
+        s.page = Page::Network;
+        s.open = true;
+        s.wifi = Some(Wifi { enabled: true, hw_enabled: true, networks, ..Wifi::default() });
+        s
+    }
+
+    fn typed(c: &str) -> KeyEvent {
+        KeyEvent { sym: 0, text: Some(c.into()), ctrl: false, alt: false }
+    }
+
+    #[test]
+    fn password_box_only_for_new_secured_networks() {
+        let net = |ssid: &str, security, saved| Network { ssid: ssid.into(), security, saved, ..Network::default() };
+        let mut s = network_page(vec![net("new", Security::Psk, false), net("old", Security::Psk, true), net("cafe", Security::Open, false)]);
+        for (ssid, wants) in [("new", true), ("old", false), ("cafe", false)] {
+            s.select(Some(ssid.into()));
+            assert_eq!(s.text_field(), wants, "{ssid}");
+        }
+    }
+
+    #[test]
+    fn typed_password_shows_as_bullets_and_is_wiped() {
+        let mut s = network_page(vec![Network { ssid: "new".into(), security: Security::Psk, ..Network::default() }]);
+        s.select(Some("new".into()));
+        for c in ["s", "3", "c"] {
+            assert!(s.key(&typed(c)));
+        }
+        let (groups, _) = s.network_groups();
+        assert!(groups.iter().flat_map(|g| &g.opts).any(|o| o.look == Look::Field && o.label == "•••"));
+        s.set_open(false);
+        assert!(s.pw.is_empty() && s.sel.is_none());
     }
 }
