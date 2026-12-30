@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf};
 use tracing::debug;
 use zbus::{Connection, OwnedObjectPath, Variant};
 
-use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, Details, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
+use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, Details, Ethernet, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
 
 /// Our logind session: `XDG_SESSION_ID` if set (rtshell may be started from another session, e.g. over
 /// ssh for tests, and acts for the seat session), else the session of our process.
@@ -274,6 +274,41 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
     }
     debug!("services: no Wi-Fi device");
     (None, st)
+}
+
+/// The first wired device, and the objects whose changes matter for it.
+pub async fn ethernet(conn: &Connection) -> (Option<Ethernet>, Vec<String>) {
+    let mut paths = Vec::new();
+    let Ok(nm) = proxy(conn, NM, "/org/freedesktop/NetworkManager", NM).await else { return (None, paths) };
+    let devices: Vec<OwnedObjectPath> = nm.call("GetDevices", &()).await.unwrap_or_default();
+    for d in devices {
+        let Ok(dev) = proxy(conn, NM, d.as_str(), "org.freedesktop.NetworkManager.Device").await else { continue };
+        // NM_DEVICE_TYPE_ETHERNET
+        if dev.get_property::<u32>("DeviceType").await.ok() != Some(1) {
+            continue;
+        }
+        paths.push(d.as_str().to_string());
+        let link = match dev.get_property::<u32>("State").await.unwrap_or(0) {
+            100 => Link::Connected,
+            40..=90 => Link::Connecting,
+            _ => Link::Disconnected,
+        };
+        let mut e = Ethernet { link, details: None };
+        if link == Link::Connected
+            && let Ok(ip) = dev.get_property::<OwnedObjectPath>("Ip4Config").await
+            && ip.as_str() != "/"
+        {
+            paths.push(ip.as_str().to_string());
+            let mut details = ip4(conn, ip.as_str()).await;
+            if let Ok(wired) = proxy(conn, NM, d.as_str(), "org.freedesktop.NetworkManager.Device.Wired").await {
+                details.mac = wired.get_property::<String>("HwAddress").await.unwrap_or_default();
+                details.mbit = wired.get_property::<u32>("Speed").await.unwrap_or(0);
+            }
+            e.details = Some(details);
+        }
+        return (Some(e), paths);
+    }
+    (None, paths)
 }
 
 /// The addresses of an NM IP4Config object.

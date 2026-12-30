@@ -109,13 +109,21 @@ pub struct Wifi {
     pub details: Option<Details>,
 }
 
+/// The first wired adapter (the Surface only has one with a USB adapter plugged in).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ethernet {
+    pub link: Link,
+    /// Addresses of the connection in use (None unless connected).
+    pub details: Option<Details>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Details {
     /// "192.168.1.20/24".
     pub address: String,
     pub gateway: String,
     pub dns: Vec<String>,
-    /// The Wi-Fi adapter's MAC address.
+    /// The adapter's MAC address.
     pub mac: String,
     /// Link speed in Mbit/s (0 = unknown).
     pub mbit: u32,
@@ -194,6 +202,7 @@ pub struct Sys {
     /// 0-1 of the backlight's maximum.
     pub brightness: Option<f32>,
     pub wifi: Option<Wifi>,
+    pub ethernet: Option<Ethernet>,
     pub bluetooth: Option<Bluetooth>,
     /// iio-sensor-proxy's accelerometer orientation ("normal", "left-up", "right-up", "bottom-up",
     /// "undefined"); None = no accelerometer. Only updated while claimed (`Command::Accelerometer(true)`).
@@ -894,6 +903,9 @@ impl Ctx {
                 self.nm = nm;
                 self.watch_join().await;
                 self.nm_paths = self.nm.paths.clone();
+                let (ethernet, paths) = read::ethernet(&self.conn).await;
+                self.sys.ethernet = ethernet;
+                self.nm_paths.extend(paths);
                 if let Some(a) = self.joining.as_ref().and_then(|j| j.active.as_ref()) {
                     self.nm_paths.push(a.as_str().to_string());
                 }
