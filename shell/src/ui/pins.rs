@@ -162,7 +162,7 @@ impl Pins {
             &["codium", "vscodium", "com.vscodium.codium", "code", "code-oss", "com.visualstudio.code"][..],
             &["foot", "org.codeberg.dnkl.foot", "org.kde.konsole", "org.gnome.Console", "org.gnome.Terminal"],
             &["org.kde.dolphin", "org.gnome.Nautilus", "thunar", "pcmanfm"],
-            &["systemsettings", "org.gnome.Settings"],
+            &["rtshell-settings", "systemsettings", "org.gnome.Settings"],
         ];
         for ids in pick {
             if let Some(a) = first(apps, ids) {

@@ -1039,6 +1039,11 @@ impl Springboard {
     fn launch(&mut self, app: usize, from: Rect) {
         let a = &self.apps[app];
         let req = Request::Launch { cmd: a.exec.clone(), app_ids: a.window_ids(), cwd: a.path.clone(), terminal: a.terminal, from: Some(from) };
+        // Settings is part of the shell: no window will appear, so no splash.
+        if a.exec.as_slice() == [desktop::SETTINGS_EXEC] {
+            self.requests.push(req);
+            return;
+        }
         let icon = a.icon.clone().unwrap_or_else(|| super::FALLBACK_ICON.into());
         let id = a.id.clone();
         self.requests.push(req);

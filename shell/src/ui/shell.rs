@@ -1282,6 +1282,12 @@ impl<S: Scene> Overlay for ShellUi<S> {
     fn take_requests(&mut self) -> Vec<Request> {
         self.sync_osk();
         let mut r = self.scene.take_requests();
+        // The app list's Settings entry opens the sheet here instead of starting a program.
+        let before = r.len();
+        r.retain(|req| !matches!(req, Request::Launch { cmd, .. } if cmd.as_slice() == [crate::apps::desktop::SETTINGS_EXEC]));
+        if r.len() != before {
+            self.open_settings_sheet(true);
+        }
         if let Some(p) = self.panel.as_mut() {
             r.extend(p.cc.take_requests());
         }

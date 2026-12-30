@@ -337,6 +337,15 @@ fn collect(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>, depth: u3
     }
 }
 
+/// `exec` of the built-in Settings entry: the shell opens its own Settings sheet, no program is started.
+pub const SETTINGS_EXEC: &str = "rtshell:settings";
+
+/// The Settings app as an entry in the app list. A `rtshell-settings.desktop` file replaces (or hides) it.
+fn builtin_settings(locales: &[String]) -> Option<DesktopApp> {
+    let text = format!("[Desktop Entry]\nType=Application\nName=Settings\nIcon=preferences-system\nCategories=Settings;\nExec={SETTINGS_EXEC}\n");
+    parse("rtshell-settings", Path::new("rtshell-settings.desktop"), &text, locales)
+}
+
 /// Scan every applications dir. All parsed apps (listed or not), sorted by name.
 pub fn scan() -> Vec<DesktopApp> {
     let started = std::time::Instant::now();
@@ -356,6 +365,9 @@ pub fn scan() -> Vec<DesktopApp> {
                 apps.push(app);
             }
         }
+    }
+    if !seen.contains("rtshell-settings") {
+        apps.extend(builtin_settings(&locales));
     }
     apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.id.clone()));
     info!(apps = apps.len(), listed = apps.iter().filter(|a| a.listed).count(), ms = started.elapsed().as_millis() as u64, "desktop files scanned");

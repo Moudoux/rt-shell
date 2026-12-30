@@ -991,6 +991,11 @@ impl Home {
     }
 
     fn launch_from(&mut self, mut req: Request, from: Rect, color: Rgba, icon: &str) {
+        // Settings is part of the shell: no window will appear, so no splash.
+        if matches!(&req, Request::Launch { cmd, .. } if cmd.as_slice() == [desktop::SETTINGS_EXEC]) {
+            self.requests.push(req);
+            return;
+        }
         if let Request::Launch { from: f, .. } = &mut req {
             *f = Some(from);
         }
