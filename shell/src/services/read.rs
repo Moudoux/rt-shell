@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf};
 use tracing::debug;
 use zbus::{Connection, OwnedObjectPath, Variant};
 
-use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
+use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, Details, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
 
 /// Our logind session: `XDG_SESSION_ID` if set (rtshell may be started from another session, e.g. over
 /// ssh for tests, and acts for the seat session), else the session of our process.
@@ -258,12 +258,42 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
                 }
             }
             w.networks = nets;
+            if link == Link::Connected
+                && let Ok(ip) = dev.get_property::<OwnedObjectPath>("Ip4Config").await
+                && ip.as_str() != "/"
+            {
+                st.paths.push(ip.as_str().to_string());
+                let mut d = ip4(conn, ip.as_str()).await;
+                d.mac = wl.get_property::<String>("HwAddress").await.unwrap_or_default();
+                d.mbit = wl.get_property::<u32>("Bitrate").await.unwrap_or(0) / 1000;
+                w.details = Some(d);
+            }
         }
         st.device = Some(d);
         return (Some(w), st);
     }
     debug!("services: no Wi-Fi device");
     (None, st)
+}
+
+/// The addresses of an NM IP4Config object.
+async fn ip4(conn: &Connection, path: &str) -> Details {
+    let mut d = Details::default();
+    let Ok(p) = proxy(conn, NM, path, "org.freedesktop.NetworkManager.IP4Config").await else { return d };
+    let entries = |v: Vec<Props>| -> Vec<(String, u32)> {
+        v.iter()
+            .filter_map(|e| {
+                let address = e.get("address")?.downcast_ref::<String>().ok()?;
+                Some((address, e.get("prefix").and_then(|v| v.downcast_ref::<u32>().ok()).unwrap_or(0)))
+            })
+            .collect()
+    };
+    if let Some((a, prefix)) = entries(p.get_property::<Vec<Props>>("AddressData").await.unwrap_or_default()).into_iter().next() {
+        d.address = format!("{a}/{prefix}");
+    }
+    d.gateway = p.get_property::<String>("Gateway").await.unwrap_or_default();
+    d.dns = entries(p.get_property::<Vec<Props>>("NameserverData").await.unwrap_or_default()).into_iter().map(|(a, _)| a).collect();
+    d
 }
 
 /// The accelerometer orientation (None without iio-sensor-proxy or an accelerometer).

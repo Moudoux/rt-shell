@@ -107,6 +107,8 @@ enum Look {
     Row { icon: String, status: String },
     /// The password box (the label is what it shows).
     Field,
+    /// A line of facts (the label is the name), not a button.
+    Info(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -447,6 +449,9 @@ impl Settings {
             None => groups.push(group("Wi-Fi is not available", Vec::new())),
             Some(w) => {
                 groups.push(group("Wi-Fi", on_off(w.enabled, NetAct::Wifi)));
+                if let Some(info) = connection_info(w) {
+                    groups.push(info);
+                }
                 // The expanded network comes first: the on-screen keyboard covers the bottom of the page.
                 if let Some(n) = self.selected_network() {
                     let connecting = self.connecting(n);
@@ -480,7 +485,8 @@ impl Settings {
                     let t = &self.theme.settings;
                     let row = t.chip_height + t.chip_gap;
                     let above = if self.sel.is_some() { 5.0 } else { 3.0 };
-                    let fit = (((self.h - 2.0 * t.padding - above * row - 2.0 * t.gap) / row).floor() as usize).max(3);
+                    let info = connection_info(w).map_or(0.0, |g| g.opts.len() as f32 * (t.label_size * 1.5 + t.chip_gap) + 2.0 * t.gap);
+                    let fit = (((self.h - 2.0 * t.padding - above * row - info - 2.0 * t.gap) / row).floor() as usize).max(3);
                     let rows: Vec<Opt> = w
                         .networks
                         .iter()
@@ -810,7 +816,7 @@ impl Settings {
                 Look::Text => t.chip_min_width,
                 Look::Swatch(_) => t.swatch + 2.0 * t.ring,
                 Look::Thumb(_) => t.thumb as f32 + 2.0 * t.ring,
-                Look::Row { .. } | Look::Field => column_w,
+                Look::Row { .. } | Look::Field | Look::Info(_) => column_w,
             };
             let columns = (((column_w + t.chip_gap) / (cell + t.chip_gap)).floor() as usize).max(1);
             let grid = tree.add(col, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Grid { columns, gap: t.chip_gap }));
@@ -844,6 +850,14 @@ impl Settings {
                         tree.add(name, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, fg)));
                         let end = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width), Size::Fill(1.0)));
                         tree.add(end, Node::new().align(Align::End, Align::Center).paint(text(status, t.label_size, theme.font.weight_body, fg)));
+                        n
+                    }
+                    Look::Info(value) => {
+                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.label_size * 1.5)).layout(Layout::Row { gap: t.label_gap }).clip());
+                        let key = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width), Size::Fill(1.0)));
+                        tree.add(key, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
+                        let val = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)));
+                        tree.add(val, Node::new().align(Align::Start, Align::Center).paint(text(value, t.label_size, theme.font.weight_body, t.text.premultiplied())));
                         n
                     }
                     Look::Field => {
@@ -899,7 +913,7 @@ impl Settings {
                     }
                 };
                 // The password box only shows the typing: Connect (or Return) sends it.
-                if o.look != Look::Field {
+                if !matches!(o.look, Look::Field | Look::Info(_)) {
                     hits.push((node, Hit::Opt(gi, oi)));
                 }
             }
@@ -1006,6 +1020,34 @@ impl Settings {
 }
 
 const RESTART_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The connection in use: name, signal, security and addresses (facts NetworkManager reports).
+fn connection_info(w: &Wifi) -> Option<Group> {
+    let d = w.details.as_ref()?;
+    let name = w.ssid.clone()?;
+    let security = w.networks.iter().find(|n| n.active).map(|n| match n.security {
+        Security::Open => "Open",
+        Security::Psk => "WPA/WPA2 personal",
+        Security::Unsupported => "Other",
+    });
+    let speed = if d.mbit > 0 { format!("{} Mbit/s", d.mbit) } else { String::new() };
+    let facts = [
+        ("Signal", format!("{} %", w.strength)),
+        ("Security", security.unwrap_or_default().to_string()),
+        ("Link speed", speed),
+        ("IP address", d.address.clone()),
+        ("Gateway", d.gateway.clone()),
+        ("DNS", d.dns.join(", ")),
+        ("MAC address", d.mac.clone()),
+    ];
+    let opts = facts
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        // `act` is never used: these lines are not hit targets.
+        .map(|(k, v)| Opt { label: k.into(), act: Act::Net(NetAct::Disconnect), selected: false, look: Look::Info(v) })
+        .collect();
+    Some(Group { label: format!("Connected to {name}"), opts })
+}
 
 /// Running under `rtshell-session` (which restarts rtshell): it exports RTSHELL_SUPERVISED; older copies of
 /// the script do not, so the parent's name counts too.
@@ -1223,6 +1265,22 @@ mod tests {
 
     fn typed(c: &str) -> KeyEvent {
         KeyEvent { sym: 0, text: Some(c.into()), ctrl: false, alt: false }
+    }
+
+    #[test]
+    fn connection_info_lists_what_is_known() {
+        let w = Wifi {
+            ssid: Some("home".into()),
+            strength: 70,
+            details: Some(crate::services::Details { address: "10.0.0.2/24".into(), dns: vec!["10.0.0.1".into(), "1.1.1.1".into()], ..Default::default() }),
+            ..Wifi::default()
+        };
+        let g = connection_info(&w).unwrap();
+        assert_eq!(g.label, "Connected to home");
+        let facts: Vec<_> = g.opts.iter().map(|o| (o.label.as_str(), o.look.clone())).collect();
+        let info = |v: &str| Look::Info(v.into());
+        assert_eq!(facts, [("Signal", info("70 %")), ("IP address", info("10.0.0.2/24")), ("DNS", info("10.0.0.1, 1.1.1.1"))]);
+        assert!(connection_info(&Wifi::default()).is_none());
     }
 
     #[test]

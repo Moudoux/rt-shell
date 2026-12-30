@@ -105,6 +105,20 @@ pub struct Wifi {
     pub networks: Vec<Network>,
     /// A connection the shell started and its outcome (until the next one).
     pub join: Option<Join>,
+    /// Addresses of the connection in use (None unless connected).
+    pub details: Option<Details>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Details {
+    /// "192.168.1.20/24".
+    pub address: String,
+    pub gateway: String,
+    pub dns: Vec<String>,
+    /// The Wi-Fi adapter's MAC address.
+    pub mac: String,
+    /// Link speed in Mbit/s (0 = unknown).
+    pub mbit: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
