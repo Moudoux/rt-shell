@@ -358,6 +358,21 @@ fn text(s: &str, size: f32, weight: u16, color: Rgba) -> Paint {
     Paint::Text { text: s.into(), style: TextStyle { size, weight, ..TextStyle::default() }, color, wrap: false, layout: None }
 }
 
+/// A box for typed text. `focused` = typing goes here: an accent border and a cursor.
+fn text_box(tree: &mut Tree, parent: NodeId, theme: &Theme, value: &str, placeholder: &str, focused: bool) {
+    let t = &theme.settings;
+    let border = if focused { or_accent(&t.chip_selected, theme) } else { t.chip_fill.premultiplied() };
+    let frame = tree.add(parent, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(2.0).paint(Paint::Rect { color: border, radius: t.chip_radius }));
+    let inner = tree.add(frame, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(t.label_gap).paint(Paint::Rect { color: t.fill.premultiplied(), radius: t.chip_radius }).clip());
+    let cursor = if focused { "|" } else { "" };
+    let (shown, color) = if value.is_empty() && !placeholder.is_empty() {
+        (format!("{cursor} {placeholder}"), t.text_dim.premultiplied())
+    } else {
+        (format!("{value}{cursor}"), t.text.premultiplied())
+    };
+    tree.add(inner, Node::new().align(Align::Start, Align::Center).paint(text(&shown, t.label_size, theme.font.weight_body, color)));
+}
+
 /// A colour token that may be empty (= the accent).
 fn or_accent(s: &str, theme: &Theme) -> Rgba {
     Color::parse(s).unwrap_or(theme.colors.accent).premultiplied()
@@ -840,7 +855,7 @@ impl Settings {
                     let mut opts = Vec::new();
                     if !connecting && n.security != Security::Unsupported {
                         if needs_password(n) {
-                            let shown = if self.pw.is_empty() { "Network security key".to_string() } else { "•".repeat(self.pw.chars().count()) };
+                            let shown = "•".repeat(self.pw.chars().count());
                             opts.push(opt(&shown, NetAct::Connect, false, Look::Field));
                         }
                         opts.push(if connected {
@@ -1258,14 +1273,10 @@ impl Settings {
                         n
                     }
                     Look::Input(value) => {
-                        let ring = if o.selected { selected } else { [0.0; 4] };
                         let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).layout(Layout::Row { gap: t.label_gap }).hit());
                         let key = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width * 1.6), Size::Fill(1.0)));
                         tree.add(key, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
-                        // A two-pixel accent frame marks the line being typed into.
-                        let frame = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(2.0).paint(Paint::Rect { color: ring, radius: t.chip_radius }));
-                        let inner = tree.add(frame, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(t.label_gap).paint(Paint::Rect { color: t.fill.premultiplied(), radius: t.chip_radius }).clip());
-                        tree.add(inner, Node::new().align(Align::Start, Align::Center).paint(text(value, t.label_size, theme.font.weight_body, t.text.premultiplied())));
+                        text_box(&mut tree, n, theme, value, "", o.selected);
                         n
                     }
                     Look::Info(value) => {
@@ -1277,16 +1288,9 @@ impl Settings {
                         n
                     }
                     Look::Field => {
-                        let n = tree.add(
-                            grid,
-                            Node::new()
-                                .size(Size::Fill(1.0), Size::Fixed(t.chip_height))
-                                .padding(t.label_gap)
-                                .paint(Paint::Rect { color: t.chip_fill.premultiplied(), radius: t.chip_radius })
-                                .clip()
-                                .hit(),
-                        );
-                        tree.add(n, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.chip_text.premultiplied())));
+                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).hit());
+                        // The only box on the page: typing always goes here.
+                        text_box(&mut tree, n, theme, &o.label, "Type the password here", true);
                         n
                     }
                     Look::Swatch(c) => {
@@ -1789,6 +1793,22 @@ mod tests {
         assert_eq!((p.name.as_str(), p.autoconnect, p.metered, p.manual), ("Home", true, false, true));
         assert_eq!((p.address.as_str(), p.gateway.as_str(), p.dns.as_str()), ("10.0.0.5/24", "10.0.0.1", "1.1.1.1"));
         assert_eq!(parse_connections("a:bridge:br0\n"), []);
+    }
+
+    #[test]
+    fn typing_reaches_the_ip_field() {
+        let mut s = network_page(Vec::new());
+        s.page = Page::Network;
+        s.profile = Some(Profile { uuid: "a".into(), manual: false, address: "10.0.0.5/24".into(), ..Profile::default() });
+        s.show_view(NetView::Ip);
+        s.build();
+        s.activate(Hit::Opt(0, 1));
+        s.build();
+        assert!(s.ip.manual && s.text_field(), "manual not chosen");
+        assert!(s.key(&typed("7")));
+        s.update(Duration::ZERO, 0.1);
+        let shown: Vec<_> = s.groups.iter().flat_map(|g| &g.opts).filter_map(|o| match &o.look { Look::Input(v) => Some(v.clone()), _ => None }).collect();
+        assert_eq!(shown[0], "10.0.0.5/247");
     }
 
     #[test]
