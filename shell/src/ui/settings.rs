@@ -140,6 +140,8 @@ struct IpForm {
 }
 
 const IP_FIELDS: [&str; 3] = ["IP address / prefix", "Gateway", "DNS servers"];
+/// Shown in an empty field: only numbers can be typed, and this is their shape.
+const IP_EXAMPLES: [&str; 3] = ["Numbers, like 192.168.1.20/24", "Numbers, like 192.168.1.1", "Numbers, like 192.168.1.1, 1.1.1.1"];
 
 impl IpForm {
     fn new(p: &Profile) -> IpForm {
@@ -1276,7 +1278,11 @@ impl Settings {
                         let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).layout(Layout::Row { gap: t.label_gap }).hit());
                         let key = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width * 1.6), Size::Fill(1.0)));
                         tree.add(key, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
-                        text_box(&mut tree, n, theme, value, "", o.selected);
+                        let example = match o.act {
+                            Act::Net(NetAct::IpField(i)) => IP_EXAMPLES[i],
+                            _ => "",
+                        };
+                        text_box(&mut tree, n, theme, value, example, o.selected);
                         n
                     }
                     Look::Info(value) => {
