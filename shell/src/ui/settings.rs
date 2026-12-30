@@ -519,7 +519,6 @@ impl Settings {
 
     /// The groups of the Network page's current view.
     fn network_groups(&self) -> Vec<Group> {
-        let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
         let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
         let mut groups = Vec::new();
         match self.view {
