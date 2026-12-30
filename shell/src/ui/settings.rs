@@ -815,8 +815,7 @@ impl Settings {
         });
         groups.push(group("Connect automatically", on_off(p.autoconnect, NetAct::AutoConnect)));
         groups.push(group("Metered connection", on_off(p.metered, NetAct::Metered)));
-        let ip = if p.manual { "Edit IP settings (manual)" } else { "Edit IP settings (automatic)" };
-        groups.push(group("", vec![opt(ip, NetAct::View(NetView::Ip), false), opt("Forget", NetAct::Delete, false)]));
+        groups.push(group("", vec![opt("IP settings", NetAct::View(NetView::Ip), false), opt("Forget", NetAct::Delete, false)]));
     }
 
     fn wifi_groups(&self, groups: &mut Vec<Group>) {
