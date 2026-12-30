@@ -45,6 +45,7 @@ const MAX_LOCK_WALLPAPERS: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Network,
+    Bluetooth,
     Personalize,
     Lock,
     Keyboard,
@@ -54,12 +55,13 @@ pub enum Page {
     About,
 }
 
-const PAGES: [Page; 8] = [Page::Network, Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
+const PAGES: [Page; 9] = [Page::Network, Page::Bluetooth, Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
 
 impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Network => "Network",
+            Page::Bluetooth => "Bluetooth",
             Page::Personalize => "Personalize",
             Page::Lock => "Lock screen",
             Page::Keyboard => "Keyboard",
@@ -89,7 +91,6 @@ enum NetView {
     Overview,
     Wifi,
     Ethernet,
-    Bluetooth,
 }
 
 impl NetView {
@@ -98,7 +99,6 @@ impl NetView {
             NetView::Overview => "Network",
             NetView::Wifi => "Wi-Fi",
             NetView::Ethernet => "Ethernet",
-            NetView::Bluetooth => "Bluetooth",
         }
     }
 }
@@ -406,7 +406,7 @@ impl Settings {
 
     /// Search for Bluetooth devices only while their view is on screen.
     fn sync_discovery(&mut self) {
-        let shown = self.open && self.page == Page::Network && self.view == NetView::Bluetooth;
+        let shown = self.open && self.page == Page::Bluetooth;
         let want = shown && self.bluetooth.as_ref().is_some_and(|b| b.powered);
         if want != self.discovering {
             self.discovering = want;
@@ -519,19 +519,6 @@ impl Settings {
             let name = if e.link == Link::Disconnected { "Not connected" } else { "Network" };
             groups.push(tile("Ethernet", NetView::Ethernet, name, "network-wired", link_text(e.link)));
         }
-        groups.push(match &self.bluetooth {
-            None => missing("Bluetooth is not available"),
-            Some(b) => {
-                let connected: Vec<&str> = b.devices.iter().filter(|d| d.connected).map(|d| d.name.as_str()).collect();
-                let status = if !connected.is_empty() { "Connected" } else { "" };
-                let name = match (b.powered, connected.is_empty()) {
-                    (false, _) => "Off".to_string(),
-                    (true, true) => "On".to_string(),
-                    (true, false) => connected.join(", "),
-                };
-                tile("Bluetooth", NetView::Bluetooth, &name, "network-bluetooth", status)
-            }
-        });
         groups
     }
 
@@ -546,7 +533,6 @@ impl Settings {
                 let info = self.ethernet.as_ref().and_then(|e| e.details.as_ref()).map(|d| info_group("Connected", address_facts(d)));
                 groups.push(info.unwrap_or_else(|| group("Not connected", Vec::new())));
             }
-            NetView::Bluetooth => self.bluetooth_groups(&mut groups),
         }
         groups
     }
@@ -685,8 +671,10 @@ impl Settings {
         }
         self.page = page;
         self.sync_discovery();
-        if page == Page::Network {
+        if matches!(page, Page::Network | Page::Bluetooth) {
             self.read_services();
+        }
+        if page == Page::Network {
             self.send(Command::WifiScan);
         }
         if page == Page::Apps && !self.scanning {
@@ -759,8 +747,8 @@ impl Settings {
             vec![text_opt("On", cfg(vec![edit::edit(key, Val::Bool(true))]), on), text_opt("Off", cfg(vec![edit::edit(key, Val::Bool(false))]), !on)]
         };
         match self.page {
-            // Built by `network_groups` (two columns).
-            Page::Network => Vec::new(),
+            // Built by `network_groups` and `bluetooth_groups`.
+            Page::Network | Page::Bluetooth => Vec::new(),
             Page::Personalize => {
                 // Every theme found (built-in + theme files); one made for another layout switches the style
                 // too, which takes effect at the next sign-in (Scenes are chosen at start).
@@ -891,6 +879,11 @@ impl Settings {
         self.dirty = false;
         self.groups = match self.page {
             Page::Network => self.network_groups(),
+            Page::Bluetooth => {
+                let mut groups = Vec::new();
+                self.bluetooth_groups(&mut groups);
+                groups
+            }
             _ => self.page_groups(),
         };
         let theme = &self.theme;
@@ -1364,7 +1357,7 @@ impl Scene for Settings {
     }
 
     fn poll(&mut self) -> bool {
-        if self.open && self.page == Page::Network && self.services.as_ref().is_some_and(|s| s.generation() != self.generation) {
+        if self.open && matches!(self.page, Page::Network | Page::Bluetooth) && self.services.as_ref().is_some_and(|s| s.generation() != self.generation) {
             let before = (self.wifi.clone(), self.ethernet.clone(), self.bluetooth.clone());
             self.read_services();
             if before != (self.wifi.clone(), self.ethernet.clone(), self.bluetooth.clone()) {
@@ -1439,7 +1432,7 @@ mod tests {
         s.dirty = true;
         s.build();
         let labels: Vec<_> = s.groups.iter().map(|g| g.label.as_str()).collect();
-        assert_eq!(labels, ["Wi-Fi", "Ethernet", "Bluetooth is not available"]);
+        assert_eq!(labels, ["Wi-Fi", "Ethernet"]);
         s.activate(Hit::Opt(0, 0));
         assert_eq!((s.view, s.heading()), (NetView::Wifi, "Wi-Fi"));
         s.activate(Hit::Back);
@@ -1451,12 +1444,13 @@ mod tests {
     #[test]
     fn bluetooth_view_lists_found_devices_to_pair() {
         let mut s = network_page(Vec::new());
-        s.view = NetView::Bluetooth;
+        s.page = Page::Bluetooth;
         let mouse = crate::services::BtDevice { path: "/dev/mouse".into(), name: "Mouse".into(), ..Default::default() };
         s.bluetooth = Some(Bluetooth { powered: true, found: vec![mouse], code: Some("012345".into()), ..Bluetooth::default() });
         s.sync_discovery();
         assert!(s.discovering);
-        let groups = s.network_groups();
+        s.build();
+        let groups = &s.groups;
         assert!(groups.iter().any(|g| g.label.contains("012345")));
         let found = groups.iter().find(|g| g.label == "Other devices").unwrap();
         assert_eq!(found.opts[0].act, Act::Net(NetAct::Pair("/dev/mouse".into())));
