@@ -34,6 +34,7 @@ use smithay::reexports::calloop::ping::Ping;
 use tracing::{debug, info, warn};
 use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Proxy, message::Type as MsgType, proxy::CacheProperties};
 
+mod agent;
 mod audio;
 pub mod auth;
 pub mod greetd;
@@ -183,8 +184,14 @@ pub struct Bluetooth {
     pub powered: bool,
     /// Paired devices, connected ones first.
     pub devices: Vec<BtDevice>,
-    /// The device whose last Connect/Disconnect failed (until the next command).
+    /// The device whose last Connect/Disconnect/pairing failed (until the next command).
     pub failed: Option<String>,
+    /// Named devices in range that are not paired (only filled while searching, `Command::BtDiscover`).
+    pub found: Vec<BtDevice>,
+    /// The device being paired.
+    pub pairing: Option<String>,
+    /// The code to type on the device being paired (keyboards).
+    pub code: Option<String>,
 }
 
 /// Output volume of the default audio sink.
@@ -266,6 +273,10 @@ pub enum Command {
     SetBluetooth(bool),
     /// Connect (true) or disconnect a paired device (its object path).
     BtConnect(String, bool),
+    /// Start or stop searching for devices.
+    BtDiscover(bool),
+    /// Pair with a found device (its object path), trust it and connect.
+    BtPair(String),
     /// Claim (true) or release iio-sensor-proxy's accelerometer (it only reads the sensor while claimed).
     Accelerometer(bool),
     /// Output volume 0-1 (several in a row are merged: only the last is applied).
@@ -550,6 +561,10 @@ struct Ctx {
     joining: Option<Joining>,
     join: Option<Join>,
     bt_failed: Option<String>,
+    bt_pairing: Option<String>,
+    bt_code: Option<String>,
+    /// The pairing agent's connection (made at the first pairing).
+    agent: Option<Connection>,
     notify: Option<notify::Server>,
     /// Low-battery level last notified (see `low_level`).
     low: u8,
@@ -616,6 +631,9 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
         joining: None,
         join: None,
         bt_failed: None,
+        bt_pairing: None,
+        bt_code: None,
+        agent: None,
         notify,
         low: 0,
         notes_out: Vec::new(),
@@ -687,6 +705,16 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
                         cmds.pop();
                     }
                     cmds.push(c);
+                }
+                Ev::Call(msg) if agent::is_ours(&msg) => {
+                    if let Some(conn) = ctx.agent.as_ref()
+                        && let Some(code) = agent::handle(conn, &msg, ctx.bt_pairing.as_deref()).await
+                    {
+                        ctx.bt_code = Some(code);
+                        if !dirty.contains(&Svc::Bluetooth) {
+                            dirty.push(Svc::Bluetooth);
+                        }
+                    }
                 }
                 Ev::Call(msg) => {
                     if let Some(n) = ctx.notify.as_mut()
@@ -918,6 +946,8 @@ impl Ctx {
             Svc::Bluetooth => {
                 self.sys.bluetooth = read::bluetooth(&self.conn).await.map(|mut b| {
                     b.failed = self.bt_failed.clone();
+                    b.pairing = self.bt_pairing.clone();
+                    b.code = self.bt_code.clone();
                     b
                 })
             }
@@ -990,6 +1020,10 @@ impl Ctx {
     fn done(&mut self, done: Done) {
         match done {
             Done::BtConnect { path, ok } => {
+                if self.bt_pairing.as_ref() == Some(&path) {
+                    self.bt_pairing = None;
+                    self.bt_code = None;
+                }
                 if !ok {
                     self.bt_failed = Some(path);
                 }
@@ -1128,6 +1162,45 @@ impl Ctx {
                         .await;
                         if let Err(err) = &res {
                             warn!(%err, path = %path, on, "services: Bluetooth device connect/disconnect failed");
+                        }
+                        Ev::Done(Svc::Bluetooth, Done::BtConnect { path, ok: res.is_ok() })
+                    };
+                    streams.push(futures_util::stream::once(fut).boxed());
+                    Ok(Some(Svc::Bluetooth))
+                }
+                Command::BtDiscover(on) => {
+                    let Some(adapter) = self.sys.bluetooth.as_ref().map(|b| b.adapter.clone()) else { return Ok(None) };
+                    let p = proxy(&self.conn, BLUEZ, adapter.as_str(), "org.bluez.Adapter1").await?;
+                    p.call::<_, _, ()>(if on { "StartDiscovery" } else { "StopDiscovery" }, &()).await?;
+                    Ok(Some(Svc::Bluetooth))
+                }
+                Command::BtPair(path) => {
+                    // One at a time.
+                    if self.bt_pairing.is_some() {
+                        return Ok(None);
+                    }
+                    if self.agent.is_none() {
+                        let conn = agent::start().await?;
+                        streams.push(
+                            MessageStream::from(&conn)
+                                .filter_map(|m| futures_util::future::ready(m.ok().filter(agent::is_ours).map(Ev::Call)))
+                                .boxed(),
+                        );
+                        self.agent = Some(conn);
+                    }
+                    let Some(conn) = self.agent.clone() else { return Ok(None) };
+                    self.bt_failed = None;
+                    self.bt_pairing = Some(path.clone());
+                    let fut = async move {
+                        let res: zbus::Result<()> = async {
+                            let dev = proxy(&conn, BLUEZ, path.as_str(), "org.bluez.Device1").await?;
+                            dev.call::<_, _, ()>("Pair", &()).await?;
+                            dev.set_property("Trusted", true).await?;
+                            dev.call::<_, _, ()>("Connect", &()).await
+                        }
+                        .await;
+                        if let Err(err) = &res {
+                            warn!(%err, "bluetooth: pairing failed");
                         }
                         Ev::Done(Svc::Bluetooth, Done::BtConnect { path, ok: res.is_ok() })
                     };

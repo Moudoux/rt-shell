@@ -350,14 +350,18 @@ pub async fn bluetooth(conn: &Connection) -> Option<Bluetooth> {
         objects.iter().filter_map(|(path, ifs)| ifs.get("org.bluez.Adapter1").map(|p| (path, p))).collect();
     adapters.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     let (adapter_path, adapter) = adapters.first()?;
-    let mut devices: Vec<BtDevice> = objects
-        .iter()
-        .filter_map(|(path, ifs)| ifs.get("org.bluez.Device1").map(|p| (path, p)))
-        .filter(|(_, p)| flag(p, "Paired"))
-        .map(|(path, p)| BtDevice { path: path.as_str().to_string(), name: text(p, "Alias"), icon: text(p, "Icon"), connected: flag(p, "Connected") })
-        .collect();
-    devices.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    Some(Bluetooth { adapter: adapter_path.as_str().to_string(), powered: flag(adapter, "Powered"), devices, failed: None })
+    let list = |paired: bool| -> Vec<BtDevice> {
+        let mut devices: Vec<BtDevice> = objects
+            .iter()
+            .filter_map(|(path, ifs)| ifs.get("org.bluez.Device1").map(|p| (path, p)))
+            // Unpaired: only devices in range (RSSI) that say their name (no bare addresses).
+            .filter(|(_, p)| flag(p, "Paired") == paired && (paired || (p.contains_key("Name") && p.contains_key("RSSI"))))
+            .map(|(path, p)| BtDevice { path: path.as_str().to_string(), name: text(p, "Alias"), icon: text(p, "Icon"), connected: flag(p, "Connected") })
+            .collect();
+        devices.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        devices
+    };
+    Some(Bluetooth { adapter: adapter_path.as_str().to_string(), powered: flag(adapter, "Powered"), devices: list(true), found: list(false), ..Bluetooth::default() })
 }
 
 #[cfg(test)]

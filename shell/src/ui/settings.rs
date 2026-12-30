@@ -116,6 +116,7 @@ enum NetAct {
     Bluetooth(bool),
     /// Connect (true) or disconnect a paired device (its object path).
     Device(String, bool),
+    Pair(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +196,8 @@ pub struct Settings {
     ethernet: Option<Ethernet>,
     bluetooth: Option<Bluetooth>,
     view: NetView,
+    /// A Bluetooth device search is running for this page.
+    discovering: bool,
     /// The expanded network.
     sel: Option<String>,
     /// The password being typed for `sel` (never logged or drawn; wiped when dropped from here).
@@ -334,6 +337,7 @@ impl Settings {
             ethernet: None,
             bluetooth: None,
             view: NetView::default(),
+            discovering: false,
             sel: None,
             pw: String::new(),
             dirty: true,
@@ -357,6 +361,7 @@ impl Settings {
         } else {
             self.select(None);
         }
+        self.sync_discovery();
         self.touch = None;
     }
 
@@ -395,6 +400,17 @@ impl Settings {
         self.bluetooth = sys.bluetooth;
         if !was_on && self.wifi.as_ref().is_some_and(|w| w.enabled) && self.page == Page::Network {
             self.send(Command::WifiScan);
+        }
+        self.sync_discovery();
+    }
+
+    /// Search for Bluetooth devices only while their view is on screen.
+    fn sync_discovery(&mut self) {
+        let shown = self.open && self.page == Page::Network && self.view == NetView::Bluetooth;
+        let want = shown && self.bluetooth.as_ref().is_some_and(|b| b.powered);
+        if want != self.discovering {
+            self.discovering = want;
+            self.send(Command::BtDiscover(want));
         }
     }
 
@@ -464,6 +480,7 @@ impl Settings {
             }
             NetAct::Bluetooth(on) => self.send(Command::SetBluetooth(on)),
             NetAct::Device(path, connect) => self.send(Command::BtConnect(path, connect)),
+            NetAct::Pair(path) => self.send(Command::BtPair(path)),
         }
     }
 
@@ -473,6 +490,7 @@ impl Settings {
         if view == NetView::Wifi {
             self.send(Command::WifiScan);
         }
+        self.sync_discovery();
     }
 
     /// The overview's groups: one tile for each kind of connection.
@@ -633,6 +651,28 @@ impl Settings {
                         .collect();
                     let label = if rows.is_empty() { "No paired devices" } else { "Paired devices (tap to connect or disconnect)" };
                     groups.push(group(label, rows));
+                    if let Some(code) = &b.code {
+                        groups.push(group(&format!("Type {code} on the device, then press Enter"), Vec::new()));
+                    }
+                    // Nothing scrolls: a handful of the devices in range.
+                    let found: Vec<Opt> = b
+                        .found
+                        .iter()
+                        .take(6)
+                        .map(|d| {
+                            let status = if b.pairing.as_ref() == Some(&d.path) {
+                                "Pairing…"
+                            } else if b.failed.as_ref() == Some(&d.path) {
+                                "Failed"
+                            } else {
+                                "Tap to pair"
+                            };
+                            let icon = if d.icon.is_empty() { "network-bluetooth".to_string() } else { d.icon.clone() };
+                            opt(&d.name, NetAct::Pair(d.path.clone()), false, Look::Row { icon, status: status.into() })
+                        })
+                        .collect();
+                    let label = if found.is_empty() { "Searching for devices… put yours in pairing mode" } else { "Other devices" };
+                    groups.push(group(label, found));
                 }
             }
         }
@@ -644,6 +684,7 @@ impl Settings {
             self.view = NetView::default();
         }
         self.page = page;
+        self.sync_discovery();
         if page == Page::Network {
             self.read_services();
             self.send(Command::WifiScan);
@@ -1405,6 +1446,22 @@ mod tests {
         assert!(s.view == NetView::Overview && s.open);
         s.activate(Hit::Back);
         assert!(!s.open);
+    }
+
+    #[test]
+    fn bluetooth_view_lists_found_devices_to_pair() {
+        let mut s = network_page(Vec::new());
+        s.view = NetView::Bluetooth;
+        let mouse = crate::services::BtDevice { path: "/dev/mouse".into(), name: "Mouse".into(), ..Default::default() };
+        s.bluetooth = Some(Bluetooth { powered: true, found: vec![mouse], code: Some("012345".into()), ..Bluetooth::default() });
+        s.sync_discovery();
+        assert!(s.discovering);
+        let groups = s.network_groups();
+        assert!(groups.iter().any(|g| g.label.contains("012345")));
+        let found = groups.iter().find(|g| g.label == "Other devices").unwrap();
+        assert_eq!(found.opts[0].act, Act::Net(NetAct::Pair("/dev/mouse".into())));
+        s.set_open(false);
+        assert!(!s.discovering);
     }
 
     #[test]
