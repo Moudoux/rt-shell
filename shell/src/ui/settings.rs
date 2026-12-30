@@ -45,6 +45,7 @@ const MAX_LOCK_WALLPAPERS: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Network,
+    Wifi,
     Bluetooth,
     Personalize,
     Lock,
@@ -55,12 +56,13 @@ pub enum Page {
     About,
 }
 
-const PAGES: [Page; 9] = [Page::Network, Page::Bluetooth, Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
+const PAGES: [Page; 10] = [Page::Network, Page::Wifi, Page::Bluetooth, Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
 
 impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Network => "Network",
+            Page::Wifi => "Wi-Fi",
             Page::Bluetooth => "Bluetooth",
             Page::Personalize => "Personalize",
             Page::Lock => "Lock screen",
@@ -84,24 +86,21 @@ enum Act {
     Net(NetAct),
 }
 
-/// The Network page: an overview of the connections, and one view for each.
+/// The Network page: the saved connections, one connection's properties, and its IPv4 form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum NetView {
     #[default]
-    Overview,
-    Wifi,
-    Ethernet,
-    /// The IPv4 form of the wired (true) or Wi-Fi connection.
-    Ip(bool),
+    List,
+    Connection,
+    Ip,
 }
 
 impl NetView {
     fn title(self) -> &'static str {
         match self {
-            NetView::Overview => "Network",
-            NetView::Wifi => "Wi-Fi",
-            NetView::Ethernet => "Ethernet",
-            NetView::Ip(_) => "IP settings",
+            NetView::List => "Connections",
+            NetView::Connection => "Properties",
+            NetView::Ip => "IP settings",
         }
     }
 }
@@ -115,7 +114,6 @@ enum NetAct {
     Select(String),
     Connect,
     Disconnect,
-    Forget(String),
     Bluetooth(bool),
     /// Connect (true) or disconnect a paired device (its object path).
     Device(String, bool),
@@ -124,6 +122,11 @@ enum NetAct {
     IpMethod(bool),
     IpField(usize),
     IpSave,
+    /// Open a saved connection's properties (UUID).
+    Properties(String),
+    AutoConnect(bool),
+    Metered(bool),
+    Delete,
 }
 
 /// The IPv4 form: what is typed, before it is saved.
@@ -139,8 +142,8 @@ struct IpForm {
 const IP_FIELDS: [&str; 3] = ["IP address / prefix", "Gateway", "DNS servers"];
 
 impl IpForm {
-    fn new(d: &Details) -> IpForm {
-        IpForm { uuid: d.uuid.clone(), manual: d.manual, fields: [d.address.clone(), d.gateway.clone(), d.dns.join(", ")], focus: 0 }
+    fn new(p: &Profile) -> IpForm {
+        IpForm { uuid: p.uuid.clone(), manual: p.manual, fields: [p.address.clone(), p.gateway.clone(), p.dns.clone()], focus: 0 }
     }
 
     /// The `nmcli connection modify` properties, or what is wrong with the input.
@@ -167,20 +170,94 @@ impl IpForm {
     }
 }
 
-/// Change the saved connection and bring it up again. `nmcli` keeps the connection's password, which a
-/// plain D-Bus `Update` would need read back.
-fn apply_ip(uuid: &str, props: &[(&str, String)]) -> Result<(), String> {
-    let run = |args: &[&str]| match std::process::Command::new("nmcli").args(args).output() {
-        Ok(o) if o.status.success() => Ok(()),
+/// A saved connection, as `nmcli` reports it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Profile {
+    uuid: String,
+    name: String,
+    autoconnect: bool,
+    metered: bool,
+    manual: bool,
+    /// IPv4 address with prefix, gateway and DNS servers as typed in (empty when automatic).
+    address: String,
+    gateway: String,
+    dns: String,
+}
+
+const PROFILE_FIELDS: &str = "connection.id,connection.autoconnect,connection.metered,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns";
+
+impl Profile {
+    /// From `nmcli -g PROFILE_FIELDS`: one line per field, in that order.
+    fn parse(uuid: &str, out: &str) -> Profile {
+        let mut lines = out.lines().map(str::trim);
+        let mut next = || lines.next().unwrap_or_default().to_string();
+        let name = next();
+        let autoconnect = next() == "yes";
+        let metered = next() == "yes";
+        let manual = next() == "manual";
+        // The form edits one address.
+        let address = next().split(',').next().unwrap_or_default().to_string();
+        Profile { uuid: uuid.into(), name, autoconnect, metered, manual, address, gateway: next(), dns: next() }
+    }
+}
+
+/// Run `nmcli`; its output, or what it complained about.
+fn nmcli(args: &[&str]) -> Result<String, String> {
+    match std::process::Command::new("nmcli").args(args).output() {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
         Err(err) => Err(format!("nmcli: {err}")),
-    };
+    }
+}
+
+/// Change a saved connection; `reconnect` brings it up again so new addresses apply. `nmcli` keeps the
+/// connection's password, which a plain D-Bus `Update` would need read back.
+fn modify(uuid: &str, props: &[(&str, String)], reconnect: bool) -> Result<(), String> {
     let mut args = vec!["connection", "modify", "uuid", uuid];
     for (key, value) in props {
         args.extend([*key, value.as_str()]);
     }
-    run(&args)?;
-    run(&["--wait", "20", "connection", "up", "uuid", uuid])
+    nmcli(&args)?;
+    if reconnect {
+        nmcli(&["--wait", "20", "connection", "up", "uuid", uuid])?;
+    }
+    Ok(())
+}
+
+fn load_profile(uuid: &str) -> Result<Profile, String> {
+    nmcli(&["--escape", "no", "-g", PROFILE_FIELDS, "connection", "show", "uuid", uuid]).map(|out| Profile::parse(uuid, &out))
+}
+
+/// A saved wired or Wi-Fi connection.
+#[derive(Debug, Clone, PartialEq)]
+struct Saved {
+    uuid: String,
+    name: String,
+    wired: bool,
+}
+
+/// From `nmcli -g UUID,TYPE,NAME connection show`; other kinds (bridges, loopback) are left out.
+fn parse_connections(out: &str) -> Vec<Saved> {
+    out.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, ':');
+            let (uuid, kind, name) = (parts.next()?, parts.next()?, parts.next()?);
+            let wired = match kind {
+                "802-3-ethernet" => true,
+                "802-11-wireless" => false,
+                _ => return None,
+            };
+            Some(Saved { uuid: uuid.into(), name: name.into(), wired })
+        })
+        .collect()
+}
+
+/// What an `nmcli` thread brings back.
+enum Job {
+    Profile(Result<Profile, String>),
+    Connections(Result<String, String>),
+    Saved(Result<(), String>),
+    Deleted(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,8 +271,6 @@ enum Look {
     Row { icon: String, status: String },
     /// The password box (the label is what it shows).
     Field,
-    /// A connection on the Network overview: a square icon, the label and a status under it.
-    Tile { icon: String, status: String },
     /// A form line: the label, and what is typed at its right.
     Input(String),
     /// A line of facts (the label is the name), not a button.
@@ -263,8 +338,12 @@ pub struct Settings {
     bluetooth: Option<Bluetooth>,
     view: NetView,
     ip: IpForm,
-    /// The outcome of an `apply_ip` running on its thread.
-    ip_result: Arc<Mutex<Option<Result<(), String>>>>,
+    /// Results of the `nmcli` threads, oldest first.
+    jobs: Arc<Mutex<Vec<Job>>>,
+    /// The connection whose properties are shown (None until `nmcli` answered).
+    profile: Option<Profile>,
+    profile_uuid: String,
+    connections: Vec<Saved>,
     /// A Bluetooth device search is running for this page.
     discovering: bool,
     /// The expanded network.
@@ -408,7 +487,10 @@ impl Settings {
             view: NetView::default(),
             discovering: false,
             ip: IpForm::default(),
-            ip_result: Arc::new(Mutex::new(None)),
+            jobs: Arc::new(Mutex::new(Vec::new())),
+            profile: None,
+            profile_uuid: String::new(),
+            connections: Vec::new(),
             sel: None,
             pw: String::new(),
             dirty: true,
@@ -452,14 +534,12 @@ impl Settings {
 
     /// The password box is on screen (the on-screen keyboard comes up for it).
     pub fn text_field(&self) -> bool {
-        if !self.open || self.page != Page::Network {
-            return false;
-        }
-        match self.view {
-            NetView::Wifi => self.password_network().is_some(),
-            NetView::Ip(_) => self.ip.manual,
-            _ => false,
-        }
+        self.open
+            && match self.page {
+                Page::Wifi => self.password_network().is_some(),
+                Page::Network => self.view == NetView::Ip && self.ip.manual,
+                _ => false,
+            }
     }
 
     fn send(&self, cmd: Command) {
@@ -476,7 +556,7 @@ impl Settings {
         self.wifi = sys.wifi;
         self.ethernet = sys.ethernet;
         self.bluetooth = sys.bluetooth;
-        if !was_on && self.wifi.as_ref().is_some_and(|w| w.enabled) && self.page == Page::Network {
+        if !was_on && self.wifi.as_ref().is_some_and(|w| w.enabled) && self.page == Page::Wifi {
             self.send(Command::WifiScan);
         }
         self.sync_discovery();
@@ -551,17 +631,25 @@ impl Settings {
             }
             NetAct::Connect => self.connect(),
             NetAct::Disconnect => self.send(Command::WifiDisconnect),
-            NetAct::Forget(ssid) => {
-                info!(%ssid, "settings: forget network");
-                self.select(None);
-                self.send(Command::WifiForget(ssid));
-            }
             NetAct::Bluetooth(on) => self.send(Command::SetBluetooth(on)),
             NetAct::Device(path, connect) => self.send(Command::BtConnect(path, connect)),
             NetAct::Pair(path) => self.send(Command::BtPair(path)),
             NetAct::IpMethod(manual) => self.ip.manual = manual,
             NetAct::IpField(i) => self.ip.focus = i,
             NetAct::IpSave => self.save_ip(),
+            NetAct::Properties(uuid) => {
+                self.profile = None;
+                self.profile_uuid = uuid;
+                self.show_view(NetView::Connection);
+                self.load_profile();
+            }
+            NetAct::AutoConnect(on) => self.set_property("connection.autoconnect", on),
+            NetAct::Metered(on) => self.set_property("connection.metered", on),
+            NetAct::Delete => {
+                info!("settings: forget connection");
+                let uuid = self.profile_uuid.clone();
+                self.run(move || Job::Deleted(nmcli(&["connection", "delete", "uuid", &uuid])));
+            }
         }
     }
 
@@ -579,77 +667,125 @@ impl Settings {
         };
         info!(manual = self.ip.manual, "settings: IP settings");
         self.status = Some("Saving…".into());
-        let (uuid, slot, ping) = (self.ip.uuid.clone(), self.ip_result.clone(), self.ping.clone());
+        let uuid = self.ip.uuid.clone();
+        // Only the connection in use is reconnected: saving another one must not switch to it.
+        let active = self.in_use(&uuid).is_some();
+        self.run(move || Job::Saved(modify(&uuid, &props, active)));
+    }
+
+    /// Do `job` on a thread (`nmcli` takes a while); its result arrives in `poll`.
+    fn run(&mut self, job: impl FnOnce() -> Job + Send + 'static) {
+        let (slot, ping) = (self.jobs.clone(), self.ping.clone());
         let spawned = std::thread::Builder::new().name("nmcli".into()).spawn(move || {
-            let res = apply_ip(&uuid, &props);
-            if let Err(err) = &res {
-                warn!(%err, "settings: nmcli failed");
-            }
-            *slot.lock().unwrap() = Some(res);
+            let done = job();
+            slot.lock().unwrap().push(done);
             ping.ping();
         });
         if let Err(err) = spawned {
-            self.status = Some(format!("Could not save: {err}"));
+            self.status = Some(format!("Could not run nmcli: {err}"));
         }
+    }
+
+    /// The addresses in use, if `uuid` is the wired or Wi-Fi connection that is up.
+    fn in_use(&self, uuid: &str) -> Option<&Details> {
+        [self.details(false), self.details(true)].into_iter().flatten().find(|d| d.uuid == uuid)
+    }
+
+    fn set_property(&mut self, key: &'static str, on: bool) {
+        let uuid = self.profile_uuid.clone();
+        let value = if on { "yes" } else { "no" }.to_string();
+        self.run(move || Job::Saved(modify(&uuid, &[(key, value)], false)));
+    }
+
+    fn load_profile(&mut self) {
+        let uuid = self.profile_uuid.clone();
+        self.run(move || Job::Profile(load_profile(&uuid)));
+    }
+
+    fn finish(&mut self, job: Job) {
+        let failed = |what: &str, err: String| {
+            warn!(%err, "settings: nmcli failed");
+            Some(format!("Could not {what}: {err}"))
+        };
+        match job {
+            // A late answer for a connection that is no longer shown is dropped.
+            Job::Profile(Ok(p)) if p.uuid == self.profile_uuid => self.profile = Some(p),
+            Job::Profile(Ok(_)) => {}
+            Job::Profile(Err(err)) => self.status = failed("read the connection", err),
+            Job::Connections(Ok(out)) => self.connections = parse_connections(&out),
+            Job::Connections(Err(err)) => self.status = failed("list connections", err),
+            Job::Saved(res) => {
+                self.status = match res {
+                    Ok(()) => Some("Saved.".into()),
+                    Err(err) => failed("save", err),
+                };
+                self.load_profile();
+            }
+            Job::Deleted(Ok(_)) => {
+                if self.page == Page::Network {
+                    self.show_view(NetView::List);
+                }
+            }
+            Job::Deleted(Err(err)) => self.status = failed("forget", err),
+        }
+    }
+
+    fn list_connections(&mut self) {
+        self.run(|| Job::Connections(nmcli(&["--escape", "no", "-g", "UUID,TYPE,NAME", "connection", "show"])));
     }
 
     fn show_view(&mut self, view: NetView) {
         self.select(None);
         self.status = None;
-        if let NetView::Ip(wired) = view {
-            self.ip = self.details(wired).map(IpForm::new).unwrap_or_default();
+        match view {
+            NetView::List => self.list_connections(),
+            NetView::Ip => self.ip = self.profile.as_ref().map(IpForm::new).unwrap_or_default(),
+            _ => {}
         }
         self.view = view;
-        if view == NetView::Wifi {
-            self.send(Command::WifiScan);
-        }
+
         self.sync_discovery();
     }
 
-    /// The overview's groups: one tile for each kind of connection.
-    fn overview_groups(&self) -> Vec<Group> {
-        let tile = |heading: &str, view: NetView, name: &str, icon: &str, status: &str| Group {
-            label: heading.into(),
-            opts: vec![Opt { label: name.into(), act: Act::Net(NetAct::View(view)), selected: false, look: Look::Tile { icon: icon.into(), status: status.into() } }],
-        };
-        let missing = |label: &str| Group { label: label.into(), opts: Vec::new() };
-        let link_text = |link: Link| match link {
-            Link::Connected => "Connected",
-            Link::Connecting => "Connecting…",
-            Link::Disconnected => "",
-        };
+    /// The saved connections, wired first, the ones in use on top. Nothing scrolls: as many as fit.
+    fn list_groups(&self) -> Vec<Group> {
+        let t = &self.theme.settings;
+        let fit = (((self.h - 2.0 * t.padding - 2.0 * (t.label_size * 2.0 + t.gap)) / (t.chip_height + t.chip_gap)).floor() as usize).saturating_sub(1).max(4);
+        let mut left = fit;
         let mut groups = Vec::new();
-        groups.push(match &self.wifi {
-            None => missing("Wi-Fi is not available"),
-            Some(w) => {
-                let name = w.ssid.clone().filter(|_| w.enabled && w.link != Link::Disconnected);
-                let icon = if name.is_some() { signal_icon(w.strength) } else { "network-wireless" };
-                let status = if !w.enabled { "Off" } else { link_text(w.link) };
-                tile("Wi-Fi", NetView::Wifi, name.as_deref().unwrap_or("Not connected"), icon, status)
+        for (label, wired) in [("Wired", true), ("Wi-Fi", false)] {
+            let mut saved: Vec<&Saved> = self.connections.iter().filter(|c| c.wired == wired).collect();
+            saved.sort_by_key(|c| (self.in_use(&c.uuid).is_none(), c.name.to_lowercase()));
+            let rows: Vec<Opt> = saved
+                .into_iter()
+                .take(left)
+                .map(|c| {
+                    let status = if self.in_use(&c.uuid).is_some() { "Connected" } else { "Saved" };
+                    let icon = if c.wired { "network-wired" } else { "network-wireless" };
+                    let look = Look::Row { icon: icon.into(), status: status.into() };
+                    Opt { label: c.name.clone(), act: Act::Net(NetAct::Properties(c.uuid.clone())), selected: false, look }
+                })
+                .collect();
+            left -= rows.len();
+            if !rows.is_empty() {
+                groups.push(Group { label: label.into(), opts: rows });
             }
-        });
-        if let Some(e) = &self.ethernet {
-            let name = if e.link == Link::Disconnected { "Not connected" } else { "Network" };
-            groups.push(tile("Ethernet", NetView::Ethernet, name, "network-wired", link_text(e.link)));
+        }
+        if groups.is_empty() {
+            groups.push(Group { label: "No saved connections".into(), opts: Vec::new() });
         }
         groups
     }
 
     /// The groups of the Network page's current view.
     fn network_groups(&self) -> Vec<Group> {
+        let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
         let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
         let mut groups = Vec::new();
         match self.view {
-            NetView::Overview => return self.overview_groups(),
-            NetView::Wifi => self.wifi_groups(&mut groups),
-            NetView::Ethernet => {
-                match self.details(true) {
-                    Some(d) => groups.extend([info_group("Connected", address_facts(d)), ip_button(true)]),
-                    None => groups.push(group("Not connected", Vec::new())),
-                }
-            }
-            NetView::Ip(_) => {
-                let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
+            NetView::List => return self.list_groups(),
+            NetView::Connection => self.property_groups(&mut groups),
+            NetView::Ip => {
                 let method = |label: &str, manual: bool| opt(label, NetAct::IpMethod(manual), self.ip.manual == manual, Look::Text);
                 groups.push(group("IP assignment", vec![method("Automatic (DHCP)", false), method("Manual", true)]));
                 if self.ip.manual {
@@ -662,6 +798,27 @@ impl Settings {
         groups
     }
 
+    /// One connection's facts and settings, the same for wired and Wi-Fi.
+    fn property_groups(&self, groups: &mut Vec<Group>) {
+        let opt = |label: &str, act: NetAct, selected: bool| Opt { label: label.into(), act: Act::Net(act), selected, look: Look::Text };
+        let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
+        let on_off = |on: bool, act: fn(bool) -> NetAct| vec![opt("On", act(true), on), opt("Off", act(false), !on)];
+        let Some(p) = &self.profile else {
+            groups.push(group("Reading the connection…", Vec::new()));
+            return;
+        };
+        let wifi = self.wifi.as_ref().filter(|w| w.details.as_ref().is_some_and(|d| d.uuid == p.uuid));
+        groups.push(match (wifi.and_then(connection_info), self.in_use(&p.uuid)) {
+            (Some(info), _) => info,
+            (None, Some(d)) => info_group(&format!("Connected to {}", p.name), address_facts(d)),
+            (None, None) => group(&format!("{}: not connected", p.name), Vec::new()),
+        });
+        groups.push(group("Connect automatically", on_off(p.autoconnect, NetAct::AutoConnect)));
+        groups.push(group("Metered connection", on_off(p.metered, NetAct::Metered)));
+        let ip = if p.manual { "Edit IP settings (manual)" } else { "Edit IP settings (automatic)" };
+        groups.push(group("", vec![opt(ip, NetAct::View(NetView::Ip), false), opt("Forget", NetAct::Delete, false)]));
+    }
+
     fn wifi_groups(&self, groups: &mut Vec<Group>) {
         let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
         let on_off = |on: bool, act: fn(bool) -> NetAct| vec![opt("On", act(true), on, Look::Text), opt("Off", act(false), !on, Look::Text)];
@@ -670,10 +827,6 @@ impl Settings {
             None => groups.push(group("Wi-Fi is not available", Vec::new())),
             Some(w) => {
                 groups.push(group("Wi-Fi", on_off(w.enabled, NetAct::Wifi)));
-                if let Some(info) = connection_info(w) {
-                    groups.push(info);
-                    groups.push(ip_button(false));
-                }
                 // The expanded network comes first: the on-screen keyboard covers the bottom of the page.
                 if let Some(n) = self.selected_network() {
                     let connecting = self.connecting(n);
@@ -696,9 +849,6 @@ impl Settings {
                         } else {
                             opt("Connect", NetAct::Connect, false, Look::Text)
                         });
-                        if n.saved {
-                            opts.push(opt("Forget", NetAct::Forget(n.ssid.clone()), false, Look::Text));
-                        }
                     }
                     groups.push(group(&label, opts));
                 }
@@ -706,9 +856,8 @@ impl Settings {
                     // Nothing scrolls: as many networks as fit under the groups above.
                     let t = &self.theme.settings;
                     let row = t.chip_height + t.chip_gap;
-                    let above = if self.sel.is_some() { 5.0 } else { 3.0 } + if w.details.is_some() { 1.0 } else { 0.0 };
-                    let info = connection_info(w).map_or(0.0, |g| g.opts.len() as f32 * (t.label_size * 1.5 + t.chip_gap) + 2.0 * t.gap);
-                    let fit = (((self.h - 2.0 * t.padding - above * row - info - 2.0 * t.gap) / row).floor() as usize).max(3);
+                    let above = if self.sel.is_some() { 5.0 } else { 3.0 };
+                    let fit = (((self.h - 2.0 * t.padding - above * row - 2.0 * t.gap) / row).floor() as usize).max(3);
                     let rows: Vec<Opt> = w
                         .networks
                         .iter()
@@ -797,11 +946,13 @@ impl Settings {
         }
         self.page = page;
         self.sync_discovery();
-        if matches!(page, Page::Network | Page::Bluetooth) {
+        if matches!(page, Page::Network | Page::Wifi | Page::Bluetooth) {
             self.read_services();
         }
-        if page == Page::Network {
-            self.send(Command::WifiScan);
+        match page {
+            Page::Wifi => self.send(Command::WifiScan),
+            Page::Network if self.view == NetView::List => self.list_connections(),
+            _ => {}
         }
         if page == Page::Apps && !self.scanning {
             self.scan_apps();
@@ -873,8 +1024,8 @@ impl Settings {
             vec![text_opt("On", cfg(vec![edit::edit(key, Val::Bool(true))]), on), text_opt("Off", cfg(vec![edit::edit(key, Val::Bool(false))]), !on)]
         };
         match self.page {
-            // Built by `network_groups` and `bluetooth_groups`.
-            Page::Network | Page::Bluetooth => Vec::new(),
+            // Built by `network_groups`, `wifi_groups` and `bluetooth_groups`.
+            Page::Network | Page::Wifi | Page::Bluetooth => Vec::new(),
             Page::Personalize => {
                 // Every theme found (built-in + theme files); one made for another layout switches the style
                 // too, which takes effect at the next sign-in (Scenes are chosen at start).
@@ -1005,6 +1156,11 @@ impl Settings {
         self.dirty = false;
         self.groups = match self.page {
             Page::Network => self.network_groups(),
+            Page::Wifi => {
+                let mut groups = Vec::new();
+                self.wifi_groups(&mut groups);
+                groups
+            }
             Page::Bluetooth => {
                 let mut groups = Vec::new();
                 self.bluetooth_groups(&mut groups);
@@ -1066,7 +1222,7 @@ impl Settings {
                 Look::Text => t.chip_min_width,
                 Look::Swatch(_) => t.swatch + 2.0 * t.ring,
                 Look::Thumb(_) => t.thumb as f32 + 2.0 * t.ring,
-                Look::Row { .. } | Look::Tile { .. } | Look::Field | Look::Input(_) | Look::Info(_) => content_w,
+                Look::Row { .. } | Look::Field | Look::Input(_) | Look::Info(_) => content_w,
             };
             let columns = (((content_w + t.chip_gap) / (cell + t.chip_gap)).floor() as usize).max(1);
             let grid = tree.add(col, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Grid { columns, gap: t.chip_gap }));
@@ -1100,16 +1256,6 @@ impl Settings {
                         tree.add(name, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, fg)));
                         let end = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width), Size::Fill(1.0)));
                         tree.add(end, Node::new().align(Align::End, Align::Center).paint(text(status, t.label_size, theme.font.weight_body, fg)));
-                        n
-                    }
-                    Look::Tile { icon, status } => {
-                        let side = t.chip_height + t.chip_gap;
-                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(side)).layout(Layout::Row { gap: t.label_gap * 1.5 }).hit());
-                        let square = tree.add(n, Node::new().size(Size::Fixed(side), Size::Fixed(side)).paint(Paint::Rect { color: selected, radius: t.chip_radius }));
-                        tree.add(square, Node::new().align(Align::Center, Align::Center).paint(Paint::Icon { name: icon.clone(), size: (side * 0.6) as u32 }));
-                        let lines = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Column { gap: t.label_gap * 0.5 }).clip());
-                        tree.add(lines, Node::new().paint(text(&o.label, t.label_size, theme.font.weight_body, t.text.premultiplied())));
-                        tree.add(lines, Node::new().paint(text(status, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
                         n
                     }
                     Look::Input(value) => {
@@ -1218,12 +1364,8 @@ impl Settings {
 
     /// The back arrow: out of a connection's view first, then out of Settings.
     fn back(&mut self) {
-        if self.page == Page::Network && self.view != NetView::Overview {
-            self.show_view(match self.view {
-                NetView::Ip(true) => NetView::Ethernet,
-                NetView::Ip(false) => NetView::Wifi,
-                _ => NetView::Overview,
-            });
+        if self.page == Page::Network && self.view != NetView::List {
+            self.show_view(if self.view == NetView::Ip { NetView::Connection } else { NetView::List });
             self.dirty = true;
         } else {
             self.set_open(false);
@@ -1315,11 +1457,6 @@ impl Settings {
 }
 
 const RESTART_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
-
-/// The button under a connection's facts that opens its IP form.
-fn ip_button(wired: bool) -> Group {
-    Group { label: String::new(), opts: vec![Opt { label: "Edit IP settings".into(), act: Act::Net(NetAct::View(NetView::Ip(wired))), selected: false, look: Look::Text }] }
-}
 
 /// Lines of facts as a group; empty ones are left out.
 fn info_group(label: &str, facts: Vec<(&str, String)>) -> Group {
@@ -1480,7 +1617,7 @@ impl Scene for Settings {
         if !self.open {
             return false;
         }
-        if self.text_field() && matches!(self.view, NetView::Ip(_)) {
+        if self.text_field() && self.page == Page::Network {
             let field = &mut self.ip.fields[self.ip.focus];
             let used = match key.sym {
                 k::KEY_BackSpace => {
@@ -1504,7 +1641,7 @@ impl Scene for Settings {
                 return true;
             }
         }
-        if self.text_field() && self.view == NetView::Wifi {
+        if self.text_field() && self.page == Page::Wifi {
             if matches!(key.sym, k::KEY_Return | k::KEY_KP_Enter) {
                 self.connect();
                 self.dirty = true;
@@ -1528,7 +1665,7 @@ impl Scene for Settings {
     }
 
     fn poll(&mut self) -> bool {
-        if self.open && matches!(self.page, Page::Network | Page::Bluetooth) && self.services.as_ref().is_some_and(|s| s.generation() != self.generation) {
+        if self.open && matches!(self.page, Page::Network | Page::Wifi | Page::Bluetooth) && self.services.as_ref().is_some_and(|s| s.generation() != self.generation) {
             let before = (self.wifi.clone(), self.ethernet.clone(), self.bluetooth.clone());
             self.read_services();
             if before != (self.wifi.clone(), self.ethernet.clone(), self.bluetooth.clone()) {
@@ -1536,11 +1673,11 @@ impl Scene for Settings {
                 return true;
             }
         }
-        if let Some(res) = self.ip_result.lock().unwrap().take() {
-            self.status = Some(match res {
-                Ok(()) => "Saved.".into(),
-                Err(err) => format!("Could not save: {err}"),
-            });
+        let done = std::mem::take(&mut *self.jobs.lock().unwrap());
+        if !done.is_empty() {
+            for job in done {
+                self.finish(job);
+            }
             self.dirty = true;
             return self.open;
         }
@@ -1592,8 +1729,7 @@ mod tests {
     fn network_page(networks: Vec<Network>) -> Settings {
         let (ping, _source) = smithay::reexports::calloop::ping::make_ping().unwrap();
         let mut s = Settings::new(&Theme::load("dark"), Some("/nonexistent/config.toml".into()), ping);
-        s.page = Page::Network;
-        s.view = NetView::Wifi;
+        s.page = Page::Wifi;
         s.open = true;
         s.wifi = Some(Wifi { enabled: true, hw_enabled: true, networks, ..Wifi::default() });
         s
@@ -1604,18 +1740,17 @@ mod tests {
     }
 
     #[test]
-    fn overview_tiles_open_a_view_and_back_returns() {
+    fn connections_open_properties_and_back_returns() {
         let mut s = network_page(Vec::new());
-        s.view = NetView::Overview;
-        s.ethernet = Some(Ethernet { link: Link::Connected, details: None });
-        s.dirty = true;
+        s.page = Page::Network;
+        s.connections = parse_connections("a:802-11-wireless:Home\nb:802-3-ethernet:Wired: dock\nc:loopback:lo\n");
         s.build();
-        let labels: Vec<_> = s.groups.iter().map(|g| g.label.as_str()).collect();
-        assert_eq!(labels, ["Wi-Fi", "Ethernet"]);
-        s.activate(Hit::Opt(0, 0));
-        assert_eq!((s.view, s.heading()), (NetView::Wifi, "Wi-Fi"));
+        let rows: Vec<_> = s.groups.iter().map(|g| (g.label.as_str(), g.opts[0].label.as_str())).collect();
+        assert_eq!(rows, [("Wired", "Wired: dock"), ("Wi-Fi", "Home")]);
+        s.activate(Hit::Opt(1, 0));
+        assert_eq!((s.view, s.profile_uuid.as_str(), s.heading()), (NetView::Connection, "a", "Properties"));
         s.activate(Hit::Back);
-        assert!(s.view == NetView::Overview && s.open);
+        assert!(s.view == NetView::List && s.open);
         s.activate(Hit::Back);
         assert!(!s.open);
     }
@@ -1647,6 +1782,14 @@ mod tests {
         }
         form.manual = false;
         assert_eq!(form.properties().unwrap()[0], ("ipv4.method", "auto".to_string()));
+    }
+
+    #[test]
+    fn profile_and_wired_list_from_nmcli() {
+        let p = Profile::parse("u1", "Home\nyes\nunknown\nmanual\n10.0.0.5/24, 10.0.0.6/24\n10.0.0.1\n1.1.1.1\n");
+        assert_eq!((p.name.as_str(), p.autoconnect, p.metered, p.manual), ("Home", true, false, true));
+        assert_eq!((p.address.as_str(), p.gateway.as_str(), p.dns.as_str()), ("10.0.0.5/24", "10.0.0.1", "1.1.1.1"));
+        assert_eq!(parse_connections("a:bridge:br0\n"), []);
     }
 
     #[test]
@@ -1682,7 +1825,8 @@ mod tests {
         for c in ["s", "3", "c"] {
             assert!(s.key(&typed(c)));
         }
-        let groups = s.network_groups();
+        let mut groups = Vec::new();
+        s.wifi_groups(&mut groups);
         assert!(groups.iter().flat_map(|g| &g.opts).any(|o| o.look == Look::Field && o.label == "•••"));
         s.set_open(false);
         assert!(s.pw.is_empty() && s.sel.is_none());

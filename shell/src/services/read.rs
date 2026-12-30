@@ -102,6 +102,7 @@ pub async fn battery(conn: &Connection) -> Option<Battery> {
 pub struct Saved {
     pub ssid: String,
     pub path: OwnedObjectPath,
+    pub uuid: String,
 }
 
 /// What the services loop keeps from a NetworkManager read (for commands and change filtering).
@@ -161,7 +162,8 @@ async fn saved_wifi(conn: &Connection) -> Vec<Saved> {
         let Ok(s) = c.call::<_, _, HashMap<String, Props>>("GetSettings", &()).await else { continue };
         let Some(w) = s.get("802-11-wireless") else { continue };
         let Some(ssid) = w.get("ssid").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<u8>::try_from(v).ok()) else { continue };
-        out.push(Saved { ssid: ssid_text(&ssid), path });
+        let uuid = s.get("connection").and_then(|c| c.get("uuid")).and_then(|v| v.downcast_ref::<String>().ok()).unwrap_or_default();
+        out.push(Saved { ssid: ssid_text(&ssid), path, uuid });
     }
     out
 }
@@ -222,6 +224,7 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
                     strength,
                     security: security(u("Flags"), u("WpaFlags"), u("RsnFlags")),
                     saved: false,
+                    uuid: String::new(),
                     active: is_active,
                 };
                 match by_ssid.get_mut(&net.ssid) {
@@ -243,7 +246,9 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
             }
             let mut nets: Vec<Network> = Vec::new();
             for (ssid, (mut net, path)) in by_ssid {
-                net.saved = st.saved.iter().any(|s| s.ssid == ssid);
+                let saved = st.saved.iter().find(|s| s.ssid == ssid);
+                net.saved = saved.is_some();
+                net.uuid = saved.map(|s| s.uuid.clone()).unwrap_or_default();
                 st.aps.insert(ssid.clone(), path);
                 st.security.insert(ssid, net.security);
                 nets.push(net);
@@ -254,7 +259,7 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
             if std::env::var_os("RTSHELL_FAKE_NETWORKS").is_some() {
                 // UI tests only: entries that are not really there (never tap Connect on them).
                 for (ssid, strength, security) in [("Test WPA2", 45, Security::Psk), ("Test Open", 30, Security::Open), ("Test Enterprise", 15, Security::Unsupported)] {
-                    nets.push(Network { ssid: ssid.into(), strength, security, saved: false, active: false });
+                    nets.push(Network { ssid: ssid.into(), strength, security, ..Network::default() });
                 }
             }
             w.networks = nets;

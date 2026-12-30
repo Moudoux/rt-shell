@@ -151,6 +151,8 @@ pub struct Network {
     pub security: Security,
     /// NetworkManager has a saved connection for it (connects without asking for the password).
     pub saved: bool,
+    /// That connection's UUID ("" if not saved).
+    pub uuid: String,
     /// In use (or being joined).
     pub active: bool,
 }
