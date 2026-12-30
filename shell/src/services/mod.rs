@@ -539,7 +539,7 @@ async fn signals(conn: &Connection, svc: Svc, sender: &'static str, interface: &
     let rule = MatchRule::builder().msg_type(MsgType::Signal).sender(sender).interface(interface).build()?;
     // A full queue stops the connection's reader, and then no method reply arrives either: the loop would hang
     // in a refresh while a reconnect or a device search floods it with signals. The default holds only 64.
-    let stream = MessageStream::for_match_rule(rule, conn, Some(SIGNAL_QUEUE)).await?;
+    let stream = MessageStream::for_match_rule(rule, conn, std::num::NonZeroUsize::new(SIGNAL_QUEUE)).await?;
     Ok(stream
         .map(move |m| {
             let path = m.ok().and_then(|m| m.header().path().map(|p| p.to_string()));
