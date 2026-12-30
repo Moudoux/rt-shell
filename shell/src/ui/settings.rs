@@ -31,7 +31,7 @@ use crate::{
     },
     overlay::{CANCEL_ALL, KeyEvent, Phase, PointerEvent, Request},
     render::{batch::Rgba, text::TextStyle},
-    services::{Bluetooth, Command, Details, Ethernet, JoinState, Link, Network, Secret, Security, Services, Wifi},
+    services::{Bluetooth, BtRequest, Command, Details, Ethernet, JoinState, Link, Network, Secret, Security, Services, Wifi},
     theme::{Color, Theme},
 };
 
@@ -118,6 +118,10 @@ enum NetAct {
     /// Connect (true) or disconnect a paired device (its object path).
     Device(String, bool),
     Pair(String),
+    /// The box for a pairing PIN or passkey, its Pair button (or Yes), and Cancel (or No).
+    PinField,
+    PinSubmit,
+    PinCancel,
     /// Automatic (false) or manual addresses in the IP form.
     IpMethod(bool),
     IpField(usize),
@@ -141,7 +145,7 @@ struct IpForm {
 
 const IP_FIELDS: [&str; 3] = ["IP address / prefix", "Gateway", "DNS servers"];
 /// Shown in an empty field: only numbers can be typed, and this is their shape.
-const IP_EXAMPLES: [&str; 3] = ["Numbers, like 192.168.1.20/24", "Numbers, like 192.168.1.1", "Numbers, like 192.168.1.1, 1.1.1.1"];
+const IP_EXAMPLES: [&str; 3] = ["192.168.1.20/24", "192.168.1.1", "192.168.1.1, 1.1.1.1"];
 
 impl IpForm {
     fn new(p: &Profile) -> IpForm {
@@ -352,6 +356,8 @@ pub struct Settings {
     sel: Option<String>,
     /// The password being typed for `sel` (never logged or drawn; wiped when dropped from here).
     pw: String,
+    /// A Bluetooth PIN or passkey being typed.
+    pin: String,
     /// Rebuild the tree before the next frame.
     dirty: bool,
 }
@@ -510,6 +516,7 @@ impl Settings {
             connections: Vec::new(),
             sel: None,
             pw: String::new(),
+            pin: String::new(),
             dirty: true,
         };
         s.build();
@@ -555,6 +562,7 @@ impl Settings {
             && match self.page {
                 Page::Wifi => self.password_network().is_some(),
                 Page::Network => self.view == NetView::Ip && self.ip.manual,
+                Page::Bluetooth => matches!(self.pairing_request(), Some(BtRequest::Pin | BtRequest::Passkey)),
                 _ => false,
             }
     }
@@ -573,6 +581,9 @@ impl Settings {
         self.wifi = sys.wifi;
         self.ethernet = sys.ethernet;
         self.bluetooth = sys.bluetooth;
+        if self.pairing_request().is_none() {
+            self.pin.clear();
+        }
         if !was_on && self.wifi.as_ref().is_some_and(|w| w.enabled) && self.page == Page::Wifi {
             self.send(Command::WifiScan);
         }
@@ -587,6 +598,20 @@ impl Settings {
             self.discovering = want;
             self.send(Command::BtDiscover(want));
         }
+    }
+
+    fn pairing_request(&self) -> Option<&BtRequest> {
+        self.bluetooth.as_ref()?.request.as_ref()
+    }
+
+    /// Reply to what the device asks while pairing.
+    fn answer_pairing(&mut self, yes: bool) {
+        let typed = matches!(self.pairing_request(), Some(BtRequest::Pin | BtRequest::Passkey));
+        if yes && typed && self.pin.is_empty() {
+            return;
+        }
+        let pin = std::mem::take(&mut self.pin);
+        self.send(Command::BtAnswer(yes.then(|| Secret::new(pin))));
     }
 
     fn selected_network(&self) -> Option<&Network> {
@@ -651,6 +676,9 @@ impl Settings {
             NetAct::Bluetooth(on) => self.send(Command::SetBluetooth(on)),
             NetAct::Device(path, connect) => self.send(Command::BtConnect(path, connect)),
             NetAct::Pair(path) => self.send(Command::BtPair(path)),
+            NetAct::PinField => {}
+            NetAct::PinSubmit => self.answer_pairing(true),
+            NetAct::PinCancel => self.answer_pairing(false),
             NetAct::IpMethod(manual) => self.ip.manual = manual,
             NetAct::IpField(i) => self.ip.focus = i,
             NetAct::IpSave => self.save_ip(),
@@ -911,6 +939,18 @@ impl Settings {
             Some(b) => {
                 groups.push(group("Bluetooth", on_off(b.powered, NetAct::Bluetooth)));
                 if b.powered {
+                    // First, so it is on screen whatever else is listed.
+                    let name = b.pairing.as_ref().and_then(|p| b.found.iter().chain(&b.devices).find(|d| &d.path == p)).map_or("the device", |d| d.name.as_str());
+                    let buttons = |yes: &str, no: &str| vec![opt(yes, NetAct::PinSubmit, false, Look::Text), opt(no, NetAct::PinCancel, false, Look::Text)];
+                    match &b.request {
+                        Some(BtRequest::Confirm(number)) => groups.push(group(&format!("Does {name} show {number}?"), buttons("Yes", "No"))),
+                        Some(request) => {
+                            let label = if *request == BtRequest::Pin { format!("Enter the PIN for {name} (often 0000 or 1234)") } else { format!("Enter the number {name} shows") };
+                            groups.push(group(&label, vec![opt("PIN", NetAct::PinField, true, Look::Input(self.pin.clone()))]));
+                            groups.push(group("", buttons("Pair", "Cancel")));
+                        }
+                        None => {}
+                    }
                     let rows: Vec<Opt> = b
                         .devices
                         .iter()
@@ -1650,6 +1690,32 @@ impl Scene for Settings {
                 return true;
             }
         }
+        if self.text_field() && self.page == Page::Bluetooth {
+            // A PIN is up to 16 characters; a passkey is a number of up to 6 digits.
+            let passkey = self.pairing_request() == Some(&BtRequest::Passkey);
+            let max = if passkey { 6 } else { 16 };
+            let used = match key.sym {
+                k::KEY_BackSpace => {
+                    self.pin.pop();
+                    true
+                }
+                k::KEY_Return | k::KEY_KP_Enter => {
+                    self.answer_pairing(true);
+                    true
+                }
+                _ => match key.text.as_deref().filter(|t| !key.ctrl && !key.alt && t.chars().all(|c| c.is_ascii_digit() || (!passkey && c.is_ascii_alphanumeric()))) {
+                    Some(t) if self.pin.len() < max => {
+                        self.pin.push_str(t);
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            if used {
+                self.dirty = true;
+                return true;
+            }
+        }
         if self.text_field() && self.page == Page::Wifi {
             if matches!(key.sym, k::KEY_Return | k::KEY_KP_Enter) {
                 self.connect();
@@ -1779,6 +1845,22 @@ mod tests {
         assert_eq!(found.opts[0].act, Act::Net(NetAct::Pair("/dev/mouse".into())));
         s.set_open(false);
         assert!(!s.discovering);
+    }
+
+    #[test]
+    fn bluetooth_pin_can_be_typed() {
+        let mut s = network_page(Vec::new());
+        s.page = Page::Bluetooth;
+        s.bluetooth = Some(Bluetooth { powered: true, request: Some(BtRequest::Pin), ..Bluetooth::default() });
+        assert!(s.text_field());
+        for c in ["0", "0", "0", "0"] {
+            assert!(s.key(&typed(c)));
+        }
+        assert_eq!(s.pin, "0000");
+        s.dirty = false;
+        s.build();
+        let acts: Vec<&Act> = s.groups.iter().flat_map(|g| &g.opts).map(|o| &o.act).collect();
+        assert!(acts.contains(&&Act::Net(NetAct::PinSubmit)) && acts.contains(&&Act::Net(NetAct::PinCancel)));
     }
 
     #[test]

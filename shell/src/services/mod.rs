@@ -197,6 +197,19 @@ pub struct Bluetooth {
     pub pairing: Option<String>,
     /// The code to type on the device being paired (keyboards).
     pub code: Option<String>,
+    /// What the device being paired wants from the user (`Command::BtAnswer`).
+    pub request: Option<BtRequest>,
+}
+
+/// A question BlueZ asks while pairing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BtRequest {
+    /// Enter the device's PIN (older devices; often 0000 or 1234).
+    Pin,
+    /// Enter the number the device shows.
+    Passkey,
+    /// Does the device show this number?
+    Confirm(String),
 }
 
 /// Output volume of the default audio sink.
@@ -223,7 +236,7 @@ pub struct Sys {
     pub volume: Option<Volume>,
 }
 
-/// A Wi-Fi password on its way to NetworkManager. `Debug` never shows it (commands are logged), and the
+/// A Wi-Fi password on its way to NetworkManager, or a Bluetooth PIN on its way to BlueZ. `Debug` never shows it (commands are logged), and the
 /// text is overwritten when it is dropped. Nothing reads a password back from NetworkManager.
 pub struct Secret(String);
 
@@ -282,6 +295,8 @@ pub enum Command {
     BtDiscover(bool),
     /// Pair with a found device (its object path), trust it and connect.
     BtPair(String),
+    /// Answer `Bluetooth::request`: the PIN or passkey, anything for yes, None to refuse.
+    BtAnswer(Option<Secret>),
     /// Claim (true) or release iio-sensor-proxy's accelerometer (it only reads the sensor while claimed).
     Accelerometer(bool),
     /// Output volume 0-1 (several in a row are merged: only the last is applied).
@@ -573,6 +588,8 @@ struct Ctx {
     bt_failed: Option<String>,
     bt_pairing: Option<String>,
     bt_code: Option<String>,
+    /// The open question and the call to reply to.
+    bt_ask: Option<(BtRequest, zbus::Message)>,
     /// The pairing agent's connection (made at the first pairing).
     agent: Option<Connection>,
     notify: Option<notify::Server>,
@@ -643,6 +660,7 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
         bt_failed: None,
         bt_pairing: None,
         bt_code: None,
+        bt_ask: None,
         agent: None,
         notify,
         low: 0,
@@ -718,9 +736,13 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
                 }
                 Ev::Call(msg) if agent::is_ours(&msg) => {
                     if let Some(conn) = ctx.agent.as_ref()
-                        && let Some(code) = agent::handle(conn, &msg, ctx.bt_pairing.as_deref()).await
+                        && let Some(event) = agent::handle(conn, &msg, ctx.bt_pairing.as_deref()).await
                     {
-                        ctx.bt_code = Some(code);
+                        match event {
+                            agent::Event::Code(code) => ctx.bt_code = Some(code),
+                            agent::Event::Ask(request, call) => ctx.bt_ask = Some((request, call)),
+                            agent::Event::Cancelled => ctx.bt_ask = None,
+                        }
                         if !dirty.contains(&Svc::Bluetooth) {
                             dirty.push(Svc::Bluetooth);
                         }
@@ -958,6 +980,7 @@ impl Ctx {
                     b.failed = self.bt_failed.clone();
                     b.pairing = self.bt_pairing.clone();
                     b.code = self.bt_code.clone();
+                    b.request = self.bt_ask.as_ref().map(|a| a.0.clone());
                     b
                 })
             }
@@ -1033,6 +1056,7 @@ impl Ctx {
                 if self.bt_pairing.as_ref() == Some(&path) {
                     self.bt_pairing = None;
                     self.bt_code = None;
+                    self.bt_ask = None;
                 }
                 if !ok {
                     self.bt_failed = Some(path);
@@ -1215,6 +1239,12 @@ impl Ctx {
                         Ev::Done(Svc::Bluetooth, Done::BtConnect { path, ok: res.is_ok() })
                     };
                     streams.push(futures_util::stream::once(fut).boxed());
+                    Ok(Some(Svc::Bluetooth))
+                }
+                Command::BtAnswer(value) => {
+                    if let (Some(conn), Some((request, call))) = (self.agent.as_ref(), self.bt_ask.take()) {
+                        agent::answer(conn, &call, &request, value.as_ref()).await;
+                    }
                     Ok(Some(Svc::Bluetooth))
                 }
                 Command::Accelerometer(on) => {
