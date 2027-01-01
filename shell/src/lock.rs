@@ -170,7 +170,7 @@ impl State {
 
     /// While the output is off nothing can be presented and nothing unlocked is shown: a lock waiting for
     /// its frame (sleep) may go ahead at once.
-    fn lock_blank_presented(&mut self) {
+    pub fn lock_blank_presented(&mut self) {
         if self.idle.blank() && let Some(o) = self.overlay.as_mut() {
             o.lock_presented();
             self.handle_overlay_requests();

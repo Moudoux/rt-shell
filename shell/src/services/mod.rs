@@ -280,8 +280,9 @@ pub enum SessionEvent {
     /// `loginctl lock-session(s)`, or our own Session.Lock call.
     Lock,
     Unlock,
-    /// The system is about to sleep (true; we hold a delay inhibitor until the lock is drawn) or woke up.
-    PrepareForSleep(bool),
+    /// The system is about to sleep (`start`; we hold a delay inhibitor until the lock is drawn) or woke up.
+    /// `ours`: after one of our own commands (filled in by the services loop).
+    PrepareForSleep { start: bool, ours: bool },
 }
 
 /// Shared between the services thread and the UI.
@@ -485,6 +486,16 @@ const POWER_AFTER_RESUME: std::time::Duration = std::time::Duration::from_secs(2
 /// Longest a pending sleep (PrepareForSleep(true) without (false)) makes the power button ignored.
 const POWER_SLEEP_PENDING: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A sleep that begins this soon after we asked for one is ours.
+const SLEEP_ASKED: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Longest wait for a D-Bus reply (libdbus's default). The loop below runs its calls one after another, and
+/// zbus waits forever by default: one lost reply stopped it for good on 2026-12-19 (after a resume; no more
+/// sleeps, power button, logind signals or status updates until restart).
+const METHOD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+/// A command or refresh taking longer than this is logged as slow (it holds up everything behind it).
+const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// At most one Network re-read per this while nobody watches the list (`Ctx::net_live`).
 const NET_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long after a scan request (Networks page opened) every NM signal re-reads at once.
@@ -545,6 +556,8 @@ struct Ctx {
     sleeping: bool,
     /// When the pending sleep was announced (PrepareForSleep(true)); monotonic, so suspended time is not counted.
     sleep_at: Option<Instant>,
+    /// When we last asked logind to sleep.
+    sleep_asked: Option<Instant>,
     /// The raw brightness before idle dimming (restored by `Dim(None)`).
     undim: Option<u32>,
     /// logind refused SetIdleHint (it allows it only for graphical sessions, not a tty one): stop asking.
@@ -558,7 +571,7 @@ struct Ctx {
 
 async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
     let t0 = Instant::now();
-    let conn = Connection::system().await?;
+    let conn = zbus::connection::Builder::system().method_timeout(METHOD_TIMEOUT).build().await?;
     let mut streams: SelectAll<BoxStream<'static, Ev>> = SelectAll::new();
     for (svc, sender, iface) in [
         (Svc::Battery, UPOWER, PROPS),
@@ -601,6 +614,7 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
         power_key: None,
         resumed_at: None,
         sleep_at: None,
+        sleep_asked: None,
         sleeps: 0,
         sleeping: false,
         undim: None,
@@ -673,10 +687,13 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
                         ping.ping();
                     }
                 }
-                Ev::Session(ev) => {
+                Ev::Session(mut ev) => {
+                    if let SessionEvent::PrepareForSleep { start: true, ours } = &mut ev {
+                        *ours = ctx.sleep_asked.take().is_some_and(|t| t.elapsed() < SLEEP_ASKED);
+                    }
                     info!(?ev, "services: logind");
                     match ev {
-                        SessionEvent::PrepareForSleep(true) => {
+                        SessionEvent::PrepareForSleep { start: true, .. } => {
                             ctx.sleeping = true;
                             ctx.sleep_at = Some(Instant::now());
                             ctx.sleeps += 1;
@@ -688,7 +705,7 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
                                 sh.waker.wake();
                             });
                         }
-                        SessionEvent::PrepareForSleep(false) => {
+                        SessionEvent::PrepareForSleep { start: false, .. } => {
                             ctx.resumed_at = Some(Instant::now());
                             ctx.sleeping = false;
                             ctx.take_inhibitor().await;
@@ -715,7 +732,11 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
         }
         let before = ctx.sys.clone();
         for svc in dirty.drain(..) {
+            let t = Instant::now();
             ctx.refresh(svc).await;
+            if t.elapsed() >= SLOW {
+                warn!(?svc, ms = t.elapsed().as_millis() as u64, "services: slow refresh");
+            }
         }
         if !ctx.notes_out.is_empty() {
             shared.notes.lock().unwrap().append(&mut ctx.notes_out);
@@ -775,7 +796,7 @@ async fn session_signals(conn: &Connection, session: Option<&OwnedObjectPath>) -
     let s = MessageStream::for_match_rule(rule, conn, None).await?;
     all.push(
         s.filter_map(|m| {
-            let ev = m.ok().and_then(|m| m.body().deserialize::<bool>().ok()).map(|b| Ev::Session(SessionEvent::PrepareForSleep(b)));
+            let ev = m.ok().and_then(|m| m.body().deserialize::<bool>().ok()).map(|start| Ev::Session(SessionEvent::PrepareForSleep { start, ours: false }));
             futures_util::future::ready(ev)
         })
         .boxed(),
@@ -1199,8 +1220,13 @@ impl Ctx {
                         _ => "PowerOff",
                     };
                     let p = proxy(&self.conn, LOGIN, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
+                    // Before the call: the signal may come before its answer.
+                    self.sleep_asked = (method == "Suspend").then(Instant::now);
                     // Not interactive: there is no polkit agent; an active local session is allowed anyway.
-                    p.call::<_, _, ()>(method, &(false,)).await?;
+                    if let Err(err) = p.call::<_, _, ()>(method, &(false,)).await {
+                        self.sleep_asked = None;
+                        return Err(err);
+                    }
                     Ok(None)
                 }
             }
@@ -1209,7 +1235,11 @@ impl Ctx {
         let ms = started.elapsed().as_millis() as u64;
         match res {
             Ok(svc) => {
-                debug!(cmd = %what, ms, "services: done");
+                if started.elapsed() >= SLOW {
+                    warn!(cmd = %what, ms, "services: slow command");
+                } else {
+                    debug!(cmd = %what, ms, "services: done");
+                }
                 svc
             }
             Err(err) => {

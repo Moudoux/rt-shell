@@ -171,6 +171,7 @@ impl State {
 
     /// Back to Active (input, resume, power plugged): output on, brightness back, timer from now.
     pub fn idle_wake(&mut self) {
+        self.wait_cancel();
         self.idle.last = Instant::now();
         let was = std::mem::replace(&mut self.idle.stage, IdleStage::Active);
         if was == IdleStage::Active {
@@ -233,7 +234,8 @@ impl State {
         // The first answer after start is not a plug event.
         let plugged = matches!((self.idle.on_ac, ac), (Some(a), Some(b)) if a != b);
         self.idle.on_ac = ac;
-        if plugged {
+        // (Not what the dark wait waits for: the charger may have changed during the sleep.)
+        if plugged && !self.wait.armed() {
             self.idle_activity();
         }
         self.idle_arm();
@@ -266,6 +268,15 @@ impl State {
             }
             None => TimeoutAction::Drop,
         }
+    }
+
+    /// Before a sleep that ends with the dark wait (wait.rs): the output off, as after an idle sleep.
+    pub fn idle_sleep_dark(&mut self) {
+        if self.idle.stage < IdleStage::Blank {
+            self.idle_enter(IdleStage::Blank);
+        }
+        self.idle.stage = IdleStage::Sleep;
+        self.lock_blank_presented();
     }
 
     fn idle_enter(&mut self, target: IdleStage) {
@@ -314,8 +325,15 @@ impl IdleInhibitHandler for State {
     fn inhibit(&mut self, surface: WlSurface) {
         info!(surface = ?surface.id(), "idle inhibitor added");
         self.idle.inhibitors.push(surface);
-        if self.idle.stage == IdleStage::Dim && self.idle_inhibited() {
-            self.idle_wake();
+        if self.idle_inhibited() {
+            // The app shown over the lock (annex) inhibits when it has its PC: that turns a blank screen on,
+            // like the dark wait does, also after a plain idle blank (2026-12-20: annex streamed to a dark
+            // screen for minutes). Other apps only undim: taking an inhibitor is not user activity.
+            let guest = self.locked() && self.lock_guest().is_some();
+            if self.idle.stage == IdleStage::Dim || (guest && self.idle.blank()) {
+                self.idle_wake();
+            }
+            self.wait_app_connected();
         }
     }
 

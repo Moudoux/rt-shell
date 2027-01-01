@@ -724,19 +724,20 @@ impl LockScreen {
                 }
             }
             SessionEvent::Unlock => self.unlock("logind"),
-            SessionEvent::PrepareForSleep(true) => {
+            SessionEvent::PrepareForSleep { start: true, ours } => {
                 self.sleep_pending = true;
                 if self.locked {
                     self.drop_curtain(true);
                 } else {
                     self.requests.push(Request::Lock(LockReason::Sleep));
                 }
+                self.requests.push(Request::SleepBegins { ours });
             }
-            SessionEvent::PrepareForSleep(false) => {
+            SessionEvent::PrepareForSleep { start: false, .. } => {
                 self.sleep_pending = false;
                 self.last_input = self.clock.now().into();
-                // Resumed: the screen comes back on (the core's idle state may still be blank).
-                self.requests.push(Request::Wake);
+                // The screen comes back on (the core's idle state may still be blank), or stays off (wait.rs).
+                self.requests.push(Request::Resumed);
             }
         }
     }

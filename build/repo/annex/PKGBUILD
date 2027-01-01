@@ -4,8 +4,8 @@
 # with each new _commit. Build: build/repo/make-repo.sh; install: build/repo/install-annex.sh (REBUILD.md).
 pkgname=annex
 pkgver=0.1.0
-pkgrel=4
-_commit=b6d3d5e7557595bcdb4ec501b8c6133893924f37
+pkgrel=8
+_commit=ae26803c00f52c34d464b300acbd5d62c2f58390
 pkgdesc="Use the Surface RT as a wireless monitor for a PC running annexd"
 arch=(armv7h)
 url="https://github.com/Moudoux/annex"

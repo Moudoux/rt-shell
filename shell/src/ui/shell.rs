@@ -20,8 +20,8 @@ use tracing::{error, info, warn};
 
 use super::{Tree, control::ControlCenter, lock::LockScreen, osk::Keyboard, settings::Settings};
 use crate::{
-    overlay::{EdgePhase, IdleStage, KeyEvent, LockReason, Overlay, Phase, PointerEvent, Request, TextPurpose, VolumeKey},
-    services::{Charge, Command, Services},
+    overlay::{EdgePhase, IdleStage, KeyEvent, LockReason, Overlay, Phase, PointerEvent, Request, TextPurpose, VolumeKey, WifiStatus},
+    services::{Charge, Command, Link, Services},
     render::{
         Painter,
         batch::{DrawList, Rect},
@@ -1579,6 +1579,21 @@ impl<S: Scene> Overlay for ShellUi<S> {
                 }
             }
             IdleStage::Sleep => s.send(Command::IdleSuspend),
+        }
+    }
+
+    fn wifi_status(&self) -> WifiStatus {
+        let Some(w) = self.services.as_ref().and_then(|s| s.snapshot().1.wifi) else { return WifiStatus::default() };
+        WifiStatus {
+            connected: w.link == Link::Connected,
+            in_range: w.networks.len(),
+            saved: w.networks.iter().filter(|n| n.saved).count(),
+        }
+    }
+
+    fn wifi_scan(&mut self) {
+        if let Some(s) = self.services.as_ref() {
+            s.send(Command::WifiScan);
         }
     }
 

@@ -86,6 +86,7 @@ impl State {
                 info!(switch = ?event.switch(), state = ?event.state(), "switch toggled");
                 // Lid closed: lock at once (logind then sleeps by default; Phase 8 design). Opened: wake.
                 if event.switch() == Some(smithay::backend::input::Switch::Lid) {
+                    self.lid_closed = event.state() == smithay::backend::input::SwitchState::On;
                     if event.state() == smithay::backend::input::SwitchState::On {
                         self.lock_session(crate::overlay::LockReason::Sleep);
                     } else {
@@ -279,6 +280,16 @@ impl State {
         self.key_input(event.key_code(), event.state(), event.time());
     }
 
+    /// Whether the app in front takes a lone tap of the Super key itself (config `input.home_key`).
+    fn app_takes_home_key(&self) -> bool {
+        let ids = &self.config.input.home_key;
+        !ids.is_empty()
+            && !self.locked()
+            && !self.overview_takes_touches()
+            && !self.overlay.as_ref().is_some_and(|o| o.panel_active())
+            && self.focused_window().and_then(|w| crate::state::window_app_id(&w)).is_some_and(|id| ids.contains(&id))
+    }
+
     /// One key event (xkb keycode = evdev + 8), from libinput or the test script's `rawkey`.
     pub fn key_input(&mut self, keycode: smithay::input::keyboard::Keycode, key_state: KeyState, time: smithay::backend::input::InputTime) {
         // A press that wakes a blank screen goes nowhere (its release neither, via `suppressed_keys`).
@@ -297,6 +308,7 @@ impl State {
         let keyboard = self.seat.get_keyboard().unwrap();
         let debug_keys = self.debug_keys;
         let mut home = false;
+        let mut app_tap = false;
         let action = keyboard.input(self, keycode, key_state, serial, time, |state, mods, handle| {
             if debug_keys {
                 // Opt-in (RTSHELL_DEBUG_KEYS=1). Only modifier keys and keys pressed with Ctrl/Alt/Super are
@@ -351,6 +363,12 @@ impl State {
                     state.suppressed_keys.push(keycode);
                     return FilterResult::Intercept(Some(action));
                 }
+                // An app with its own Home button gets a lone tap, at the release: only then is it clear that this
+                // is no shortcut, and the app never sees the other key of one.
+                if is_super && state.super_tap && state.app_takes_home_key() {
+                    state.super_for_app = true;
+                    return FilterResult::Intercept(None);
+                }
                 // The side panel (Control Center) sees keys first while it is open (Escape closes it).
                 if !is_super && let Some(o) = state.overlay.as_mut().filter(|o| o.panel_active()) {
                     let sym = handle.modified_sym();
@@ -386,6 +404,9 @@ impl State {
                 }
                 state.suppressed_keys.remove(i);
                 return FilterResult::Intercept(None);
+            } else if is_super && std::mem::take(&mut state.super_for_app) {
+                app_tap = std::mem::take(&mut state.super_tap);
+                return FilterResult::Intercept(None);
             } else if is_super && std::mem::take(&mut state.super_tap) {
                 // The release still goes to the app (it saw the press).
                 home = true;
@@ -404,6 +425,12 @@ impl State {
         }
         if home {
             self.run_action(Action::Home);
+        }
+        if app_tap && self.app_takes_home_key() {
+            info!("Super tap: to the app");
+            for state in [KeyState::Pressed, KeyState::Released] {
+                keyboard.input_forward(self, keycode, state, SERIAL_COUNTER.next_serial(), time, false);
+            }
         }
         if power_tap {
             self.run_action(Action::Power);

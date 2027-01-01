@@ -104,6 +104,10 @@ pub struct Input {
     pub edge_lock: f32,
     /// App ids that get the top, left and right edges while shown (only the bottom edge stays the shell's).
     pub edge_bottom_only: Vec<String>,
+    /// App ids that get only the top edge while shown.
+    pub edge_top: Vec<String>,
+    /// App ids that get a lone tap of the Super (Windows) key while focused, instead of Home.
+    pub home_key: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

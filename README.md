@@ -37,7 +37,7 @@ A shell alone doesn't get a Surface RT to boot Linux, so this repository has the
 | **Desktop** | rtshell: shell, lock screen, login screen, on-screen keyboard, Settings |
 | **GPU** | Mesa's open-source grate driver, with fixes and draw batching from this project |
 | **System** | Arch Linux ARM (armv7h) on a microSD card, with a local pacman repo for the patched packages |
-| **Kernel** | libre-tegra 7.0.1 + [surface-rt-patches](https://github.com/ThatzOkay/surface-rt-patches) + this project's patches 0030-0040 |
+| **Kernel** | libre-tegra 7.0.1 + [surface-rt-patches](https://github.com/ThatzOkay/surface-rt-patches) + this project's patches 0030-0042 |
 | **Boot** | APX: Fusée Gelée over USB loads U-Boot into RAM. Windows on the eMMC and the SPI flash are never written. |
 
 > **Hobby project, works on the author's device.** It is not a polished distribution: you build everything from source.
@@ -116,7 +116,7 @@ build/
   docker/            srt-cross image: Debian cross toolchain (kernel, U-Boot, payloads, image assembly)
   fusee/             setup.sh (payload + pyusb), boot-apx.sh (tethered APX boot), udev rule
   u-boot/            mainline U-Boot surface-rt_defconfig
-  kernel/            build.sh, config fragment, our kernel patches 0030-0040
+  kernel/            build.sh, config fragment, our kernel patches 0030-0042
   mesa/              mesa-grate PKGBUILD + our grate patch, built under qemu
   rootfs/            Arch Linux ARM SD image: customize.sh (in an armv7 container), overlay, assemble.sh
   repo/              local [surface] pacman repo: kernel, rtshell, annex and surface-rt-tools packages, safe updates
@@ -138,7 +138,7 @@ docs/                install guide, hardware status, GPU notes, Bluetooth, Plasm
 - Wi-Fi is WPA2 only (firmware limit).
 - The GPU is GLES 2.0 class with FP20 fragment precision. Some shaders exceed the hardware limits and fall back or are
   skipped. Firefox renders in software (its GPU renderer needs GLES 3.0).
-- Wake over Wi-Fi is new. It was tested with sleeps of a few minutes, not hours.
+- Wake over Wi-Fi needs kernel build 14: with older builds, sleeps could start ending within a second after a wake.
 - Microphone, HDMI, audio listen test and cameras: see [docs/HARDWARE.md](docs/HARDWARE.md).
 - The text console (fbcon) shows ghosted glyphs. This is cosmetic.
 

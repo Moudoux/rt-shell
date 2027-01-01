@@ -26,6 +26,7 @@ mod state;
 mod switch;
 mod theme;
 mod ui;
+mod wait;
 mod watch;
 mod winconf;
 #[cfg(feature = "xwayland")]

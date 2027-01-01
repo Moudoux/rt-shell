@@ -29,6 +29,7 @@
 //!                                submit; greeter: user:LOGIN = a user tile, switch = "Switch user"), held MS
 //!                                (default 60); `type` and `key` go to the lock while locked
 //!   lid close|open               the lid switch
+//!   appsleep begin|end           as if an app put the system to sleep / it woke up (the dark wait, wait.rs)
 //!   shot                         screenshot (as SIGUSR1)
 //!   rawkey CODE down|up          a key event through the real key path (evdev code: 116 power, 114 volume
 //!                                down, 125 Super, 42 Shift, 31 S); unlike `key`, shortcuts act
@@ -72,6 +73,8 @@ enum Step {
     LockTouch(String),
     /// Lid closed (true) or opened.
     Lid(bool),
+    /// As if an app's sleep began (true; nothing sleeps) or ended: the dark wait (wait.rs).
+    AppSleep(bool),
     Shot,
     /// A raw key event through the real key path (xkb keycode = evdev + 8; true = pressed).
     RawKey(u32, bool),
@@ -198,6 +201,11 @@ fn parse(text: &str) -> Result<Vec<Step>, String> {
                 "open" => false,
                 _ => return Err(format!("line {}: lid close|open", n + 1)),
             })),
+            "appsleep" => out.push(Step::AppSleep(match rest.trim() {
+                "begin" => true,
+                "end" => false,
+                _ => return Err(format!("line {}: appsleep begin|end", n + 1)),
+            })),
             "shot" => out.push(Step::Shot),
             "rawkey" => {
                 let mut it = rest.split_whitespace();
@@ -248,9 +256,9 @@ fn start_file(state: &mut State, path: std::path::PathBuf, delay: Duration) {
     let res = state.loop_handle.insert_source(Timer::from_duration(delay), move |_, _, state| {
         while let Some(step) = steps.get(i).cloned() {
             i += 1;
-            // Every step is user activity like real input (touches count inside `touch_down` & co.); a key
+            // Every step is user activity like real input (touches and raw keys count where they arrive); a key
             // or scroll that wakes a blank screen is dropped there too.
-            let input = !matches!(step, Step::Wait(_) | Step::Shot | Step::Quit | Step::Touch(..) | Step::OskTouch(..) | Step::LockTouch(..));
+            let input = !matches!(step, Step::Wait(_) | Step::Shot | Step::Quit | Step::AppSleep(_) | Step::RawKey(..) | Step::Touch(..) | Step::OskTouch(..) | Step::LockTouch(..));
             if input && state.idle_activity() && matches!(step, Step::Key(..) | Step::Wheel(..)) {
                 info!("input script: step woke the screen (dropped)");
                 continue;
@@ -338,6 +346,11 @@ fn start_file(state: &mut State, path: std::path::PathBuf, delay: Duration) {
                         state.lock_session(crate::overlay::LockReason::Sleep);
                     }
                 }
+                Step::AppSleep(true) => {
+                    state.lock_session(crate::overlay::LockReason::Sleep);
+                    state.wait_sleep_begins(false);
+                }
+                Step::AppSleep(false) => state.wait_resumed(),
                 Step::Shot => state.take_screenshot(),
                 Step::RawKey(code, pressed) => {
                     let ks = if pressed { smithay::backend::input::KeyState::Pressed } else { smithay::backend::input::KeyState::Released };

@@ -113,10 +113,16 @@ impl State {
                 let edges = Edges { bottom: app_shown || apps >= 1, left: app_shown && apps >= 2, top: app_shown, right };
                 // An app that takes the other edges itself (config `input.edge_bottom_only`, e.g. annex): its
                 // edge touches go to it; a split pair with such an app counts as one.
-                let only = &self.config.input.edge_bottom_only;
-                let takes_edges =
-                    !only.is_empty() && self.space.elements().any(|w| window_app_id(w).is_some_and(|id| only.iter().any(|o| *o == id)));
-                if takes_edges { edges.bottom_only() } else { edges }
+                let shown = |ids: &[String]| {
+                    !ids.is_empty() && self.space.elements().any(|w| window_app_id(w).is_some_and(|id| ids.contains(&id)))
+                };
+                if shown(&self.config.input.edge_bottom_only) {
+                    edges.bottom_only()
+                } else if shown(&self.config.input.edge_top) {
+                    edges.without_top()
+                } else {
+                    edges
+                }
             }
             // Catch an app growing back in; an app -> app switch is replaced.
             Some(s) if s.held => Edges::default(),

@@ -57,6 +57,11 @@ impl Edges {
         Edges { bottom: self.bottom, ..Edges::default() }
     }
 
+    /// All but the top edge (config `input.edge_top`).
+    pub fn without_top(self) -> Edges {
+        Edges { top: false, ..self }
+    }
+
     fn has(&self, e: Edge) -> bool {
         match e {
             Edge::Bottom => self.bottom,
@@ -389,6 +394,16 @@ mod tests {
         assert_eq!(r.up(1, ms(100)), Verdict::Swallow);
         assert_eq!(r.up(2, ms(100)), Verdict::Swallow);
         assert_eq!(r.down(3, 600.0, 765.0, ms(200), SIZE, ALL), Verdict::Swallow);
+    }
+
+    #[test]
+    fn without_top_passes_only_the_top_edge() {
+        let edges = ALL.without_top();
+        assert_eq!(edges, Edges { bottom: true, left: true, right: true, top: false });
+        let mut r = Recognizer::default();
+        assert_eq!(r.down(0, 600.0, 3.0, ms(0), SIZE, edges), Verdict::Pass);
+        assert_eq!(r.up(0, ms(10)), Verdict::Pass);
+        assert_eq!(r.down(0, 5.0, 400.0, ms(20), SIZE, edges), Verdict::Swallow);
     }
 
     #[test]

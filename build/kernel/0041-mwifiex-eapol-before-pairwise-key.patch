@@ -1,0 +1,67 @@
+Subject: [PATCH] wifi: mwifiex: send queued EAPOL frames before installing the pairwise key
+
+wpa_supplicant sends message 4 of the 4-way handshake and installs the pairwise key right after it. The frame goes to
+the bypass queue, the key to the command queue, and mwifiex_main_process() serves commands first. If both are waiting
+when it runs, the firmware gets the key before the frame and, it seems, sends message 4 encrypted. The access point never
+completes the handshake and deauthenticates 3.1 s later with reason 15 (4-way handshake timeout).
+
+Measured on the Surface RT (88W8797, p215 firmware, kernel 12) with build/wifi/rejoin-trace.sh: key before frame in
+7 of 7 failed joins, frame before key in 40 of 40 good ones. Before: 19 of 157 joins failed.
+
+Wait in add_key until the frame is written to the card, at most 100 ms. brcmfmac does the same
+(brcmf_netdev_wait_pend8021x). Mainline mwifiex still has the race (checked 2026-12-13).
+
+--- a/drivers/net/wireless/marvell/mwifiex/cfg80211.c
++++ b/drivers/net/wireless/marvell/mwifiex/cfg80211.c
+@@ -5,6 +5,8 @@
+  * Copyright 2011-2020 NXP
+  */
+ 
++#include <linux/iopoll.h>
++
+ #include "cfg80211.h"
+ #include "main.h"
+ #include "11n.h"
+@@ -490,6 +492,32 @@
+ 	return 0;
+ }
+ 
++#define MWIFIEX_EAPOL_TX_TIMEOUT_US	(100 * USEC_PER_MSEC)
++
++static bool mwifiex_eapol_tx_pending(struct mwifiex_adapter *adapter)
++{
++	return atomic_read(&adapter->bypass_tx_pending) ||
++	       !skb_queue_empty(&adapter->tx_data_q);
++}
++
++/*
++ * Waits until the queued EAPOL frames are written to the card.
++ *
++ * The supplicant sends message 4 of the 4-way handshake and installs the key
++ * right after it. The main process sends commands before data, so the key could
++ * overtake the frame. Message 4 then most likely goes out encrypted: the access
++ * point never gets it and ends the connection with reason 15.
++ */
++static void mwifiex_wait_eapol_tx(struct mwifiex_adapter *adapter)
++{
++	bool pending;
++
++	if (read_poll_timeout(mwifiex_eapol_tx_pending, pending, !pending,
++			      500, MWIFIEX_EAPOL_TX_TIMEOUT_US, false, adapter))
++		mwifiex_dbg(adapter, ERROR,
++			    "EAPOL frame still queued, adding the key anyway\n");
++}
++
+ /*
+  * CFG802.11 operation handler to add a network key.
+  */
+@@ -518,6 +546,9 @@
+ 		return 0;
+ 	}
+ 
++	if (pairwise)
++		mwifiex_wait_eapol_tx(priv->adapter);
++
+ 	if (mwifiex_set_encode(priv, params, params->key, params->key_len,
+ 			       key_index, peer_mac, 0)) {
+ 		mwifiex_dbg(priv->adapter, ERROR, "crypto keys added\n");

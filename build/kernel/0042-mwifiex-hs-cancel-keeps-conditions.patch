@@ -1,0 +1,87 @@
+Subject: [PATCH] wifi: mwifiex: don't keep HS_CFG_CANCEL as the host sleep conditions
+
+mwifiex_set_hs_params() cancelled host sleep by writing HS_CFG_CANCEL into adapter->hs_cfg.conditions, sending the
+command and putting the saved value back afterwards. After a wake two cancels can run at once: the SDIO resume
+(synchronous, it sleeps until the reply) and the TX or command path (hs_activated_manually). The second one saves
+HS_CFG_CANCEL as the "previous" value and restores it last. A suspend that reads the conditions in that window does
+the same and stores the result. From then on every WoWLAN sleep sent conditions 0xfffffffd (cancel minus unicast, see
+mwifiex_cfg80211_suspend), which the firmware takes as "wake on any broadcast, multicast and MAC event".
+
+Measured on the Surface RT (88W8797, p215 firmware, kernel 13, same boot): sleeps held up to 46.8 h from 2026-12-13,
+then from 2026-12-19 21:40 (first sleep after a magic-packet wake at 21:14) almost all ended within ~1 s, 393 of 408
+on 2026-12-21. With debug mask 0x7f: HS_CFG_CMD condition:0xfffffffd, and the wake was a received data packet.
+debugfs hscfg read 4294967293; writing "0 0xff 0xff" made sleeps hold again.
+
+Send the cancel from a copy and leave the stored conditions alone. As a guard, mwifiex_cfg80211_suspend() logs and
+replaces conditions that are HS_CFG_CANCEL with or without the unicast bit. Mainline has the same code (not
+checked against a newer tree than 7.0.1).
+
+--- a/drivers/net/wireless/marvell/mwifiex/cfg80211.c
++++ b/drivers/net/wireless/marvell/mwifiex/cfg80211.c
+@@ -3677,6 +3677,17 @@
+ 	memset(&hs_cfg, 0, sizeof(hs_cfg));
+ 	hs_cfg.conditions = le32_to_cpu(adapter->hs_cfg.conditions);
+ 
++	/* HS_CFG_CANCEL as a setting would wake on everything, and this
++	 * sleep would store it for the next ones. A cancel used to leave it
++	 * behind; if it is ever seen again, say so and wake on the filter only.
++	 */
++	if ((hs_cfg.conditions | HS_CFG_COND_UNICAST_DATA) == HS_CFG_CANCEL) {
++		mwifiex_dbg(adapter, ERROR,
++			    "WoWLAN: host sleep conditions %#x left from a cancel, using 0\n",
++			    hs_cfg.conditions);
++		hs_cfg.conditions = HS_CFG_COND_DEF;
++	}
++
+ 	if (adapter->mef_enh && wowlan->magic_pkt) {
+ 		if (wowlan_filter == WOWLAN_FILTER_UNICAST)
+ 			hs_cfg.conditions |= HS_CFG_COND_UNICAST_DATA;
+--- a/drivers/net/wireless/marvell/mwifiex/sta_ioctl.c
++++ b/drivers/net/wireless/marvell/mwifiex/sta_ioctl.c
+@@ -454,7 +454,7 @@
+ {
+ 	struct mwifiex_adapter *adapter = priv->adapter;
+ 	int status = 0;
+-	u32 prev_cond = 0;
++	struct mwifiex_hs_config_param cancel;
+ 
+ 	if (!hs_cfg)
+ 		return -ENOMEM;
+@@ -474,11 +474,20 @@
+ 					      &adapter->work_flags))
+ 					/* Already cancelled */
+ 					break;
+-				/* Save previous condition */
+-				prev_cond = le32_to_cpu(adapter->hs_cfg
+-							.conditions);
+-				adapter->hs_cfg.conditions =
+-						cpu_to_le32(hs_cfg->conditions);
++				/*
++				 * Send the cancel from a copy. Changing the stored
++				 * conditions for the time of the command let a second
++				 * cancel (after a wake: resume and the TX path) or a
++				 * suspend read HS_CFG_CANCEL and keep it, and every
++				 * later sleep woke on any broadcast.
++				 */
++				cancel = adapter->hs_cfg;
++				cancel.conditions = cpu_to_le32(HS_CFG_CANCEL);
++				status = mwifiex_send_cmd(priv,
++						HostCmd_CMD_802_11_HS_CFG_ENH,
++						HostCmd_ACT_GEN_SET, 0, &cancel,
++						cmd_type == MWIFIEX_SYNC_CMD);
++				break;
+ 			} else if (hs_cfg->conditions) {
+ 				adapter->hs_cfg.conditions =
+ 						cpu_to_le32(hs_cfg->conditions);
+@@ -498,11 +507,6 @@
+ 						  HostCmd_ACT_GEN_SET, 0,
+ 						  &adapter->hs_cfg,
+ 						  cmd_type == MWIFIEX_SYNC_CMD);
+-
+-			if (hs_cfg->conditions == HS_CFG_CANCEL)
+-				/* Restore previous condition */
+-				adapter->hs_cfg.conditions =
+-						cpu_to_le32(prev_cond);
+ 		} else {
+ 			adapter->hs_cfg.conditions =
+ 						cpu_to_le32(hs_cfg->conditions);

@@ -40,8 +40,15 @@ build/wowlan/wol-send.py <Surface's Wi-Fi MAC> <Surface's IP>                   
 - **Send it to the Surface's own address.** Broadcast packets didn't wake it in testing.
 - The PC must still know the Surface's MAC, and a sleeping Surface doesn't answer ARP. Turn on proxy ARP on the access
   point, or add a permanent neighbour entry on the PC.
-- Tested with sleeps of 1-2 minutes: all 7 logged wakes worked and the Surface answered pings about 5 s later (12.6 s
-  once). Longer sleeps and the battery drain with it on are untested.
+- The Surface answers pings about 5 s after the packet. Sleeps of up to 46 h held. The battery drain with it on is
+  not measured.
+- **Use kernel build 14 or newer.** Before it, two overlapping cancels after a wake could leave the chip set to wake on
+  any broadcast, and nearly every later sleep ended within a second (patch 0042). `build/wowlan/hscfg-reset.sh` resets
+  that on an older kernel without a reboot; `wake-trace.sh` logs what ended a sleep.
+- Kernel build 13 fixed failed rejoins ("reason 15", a 4-way handshake timeout): the key could overtake the last
+  handshake frame (patch 0041). Before: 19 of 157 joins failed; after: 0 of 40 (`build/wifi/rejoin-trace.sh`).
+- An access point that changes channel also wakes the Surface. If [annex](https://github.com/Moudoux/annex) put it to
+  sleep with the PC, rtshell then keeps the screen off and goes back to sleep once the Wi-Fi is back.
 - The firmware never raises its wake GPIO, so the chip signals over the SDIO interrupt (patch 0039). It also needs the wake
   filter command the Windows driver uses (0038) and a fix for a hang in gpio-tegra's resume path (0040).
 - The kernel records each sleep's progress in the PMIC. After a hang, `build/wowlan/sleep-trace.py` on the tablet says

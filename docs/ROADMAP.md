@@ -21,7 +21,7 @@ jailbreak, Windows Boot Manager, then GRUB or the EFI stub).
   `wm8962 ... ASoC error (-16)` at boot.
 - Microphone (WM8962 digital mic route, patches 0023/0024).
 - HDMI: hotplug, modes, a second output in rtshell, HDMI audio.
-- Wake over Wi-Fi: sleeps of hours, overnight drain (see [HARDWARE.md](HARDWARE.md#wake-over-wi-fi)). The power I2C bus wakes ~92 times/s at idle; the source is unknown.
+- Wake over Wi-Fi: overnight drain (see [HARDWARE.md](HARDWARE.md#wake-over-wi-fi)). The power I2C bus wakes ~92 times/s at idle; the source is unknown.
 - Bluetooth sleep-configuration vendor commands (see [BLUETOOTH.md](BLUETOOTH.md)).
 - Front camera (series exists upstream; needs a debayer path), H.264 decode in a video player.
 - Text console (fbcon) ghosting.

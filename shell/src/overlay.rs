@@ -107,8 +107,10 @@ pub enum Request {
     /// End rtshell with exit status `RESTART_EXIT` so `rtshell-session` starts it again at once (Settings'
     /// "Restart rtshell", e.g. after a theme that changes the style).
     Restart,
-    /// Count as user activity: wake a dimmed or blank screen (resume from sleep, power plugged in or out).
-    Wake,
+    /// The system is about to sleep (after a `Lock` for it); `ours`: rtshell asked for it.
+    SleepBegins { ours: bool },
+    /// The system woke up: the screen comes on, unless the dark wait keeps it off (wait.rs).
+    Resumed,
     /// The user's config.toml changed (the Settings app wrote it): apply what can change at runtime
     /// (keyboard layout and repeat, `[input]`, `[idle]`, `[apps]`, `[osk] resize_apps`).
     ConfigChanged(Box<crate::config::Config>),
@@ -124,6 +126,15 @@ pub enum IdleStage {
     Blank,
     /// The system was asked to sleep.
     Sleep,
+}
+
+/// The Wi-Fi as the dark wait needs it (wait.rs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WifiStatus {
+    pub connected: bool,
+    /// Networks in range at the last scan, and how many of them are saved.
+    pub in_range: usize,
+    pub saved: usize,
 }
 
 /// Why the session is being locked (the lock screen may show it differently, e.g. no curtain animation).
@@ -298,4 +309,9 @@ pub trait Overlay {
     fn on_ac_power(&self) -> Option<bool> {
         None
     }
+    fn wifi_status(&self) -> WifiStatus {
+        WifiStatus::default()
+    }
+    /// Look for networks now.
+    fn wifi_scan(&mut self) {}
 }

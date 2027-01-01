@@ -180,6 +180,9 @@ pub struct State {
     pub apps_shown: bool,
     /// The Super key went down with nothing else pressed since: its release toggles Home.
     pub super_tap: bool,
+    /// The Super key that is down was kept from the focused app, which gets a lone tap at its release
+    /// (config `input.home_key`).
+    pub super_for_app: bool,
     /// Hardware keyboards attached (the Type Cover): rotation stays normal while any is (rotate.rs).
     pub hw_keyboards: Vec<String>,
     /// The orientation the shell UI asked for (from the accelerometer, unless rotation is locked).
@@ -224,6 +227,9 @@ pub struct State {
     pub greeter: bool,
     /// Idle stages and inhibitors (idle.rs).
     pub idle: crate::idle::IdleState,
+    /// Waiting with the screen off after a sleep an app asked for (wait.rs).
+    pub wait: crate::wait::WaitState,
+    pub lid_closed: bool,
 }
 
 #[derive(Default)]
@@ -382,6 +388,7 @@ impl State {
             overlay: None,
             apps_shown: false,
             super_tap: false,
+            super_for_app: false,
             hw_keyboards: Vec::new(),
             want_orientation: crate::rotate::Orientation::Normal,
             frame_clock: FrameClock::new(Duration::from_micros(16_667)),
@@ -405,6 +412,8 @@ impl State {
             lock: Default::default(),
             greeter: false,
             idle: Default::default(),
+            wait: Default::default(),
+            lid_closed: false,
         }
     }
 
@@ -451,7 +460,8 @@ impl State {
                 Request::Lock(reason) => self.lock_session(reason),
                 Request::LockRested => self.lock_rested(),
                 Request::Unlock => self.unlock_session(),
-                Request::Wake => self.idle_wake(),
+                Request::SleepBegins { ours } => self.wait_sleep_begins(ours),
+                Request::Resumed => self.wait_resumed(),
                 Request::ConfigChanged(config) => self.apply_config(*config),
                 Request::Restart => {
                     info!("restart requested by the shell UI");
