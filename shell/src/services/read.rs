@@ -4,9 +4,9 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use tracing::debug;
-use zbus::{Connection, OwnedObjectPath, Variant};
+use zbus::{Connection, Proxy, OwnedObjectPath, Variant};
 
-use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
+use super::{BLUEZ, SENSORS, Battery, Bluetooth, BtDevice, Charge, Details, Ethernet, LOGIN, Link, MIN_BRIGHTNESS, NM, NM_SETTINGS, Network, PROPS, Props, Security, UPOWER, Wifi, proxy};
 
 /// Our logind session: `XDG_SESSION_ID` if set (rtshell may be started from another session, e.g. over
 /// ssh for tests, and acts for the seat session), else the session of our process.
@@ -102,6 +102,7 @@ pub async fn battery(conn: &Connection) -> Option<Battery> {
 pub struct Saved {
     pub ssid: String,
     pub path: OwnedObjectPath,
+    pub uuid: String,
 }
 
 /// What the services loop keeps from a NetworkManager read (for commands and change filtering).
@@ -161,7 +162,8 @@ async fn saved_wifi(conn: &Connection) -> Vec<Saved> {
         let Ok(s) = c.call::<_, _, HashMap<String, Props>>("GetSettings", &()).await else { continue };
         let Some(w) = s.get("802-11-wireless") else { continue };
         let Some(ssid) = w.get("ssid").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<u8>::try_from(v).ok()) else { continue };
-        out.push(Saved { ssid: ssid_text(&ssid), path });
+        let uuid = s.get("connection").and_then(|c| c.get("uuid")).and_then(|v| v.downcast_ref::<String>().ok()).unwrap_or_default();
+        out.push(Saved { ssid: ssid_text(&ssid), path, uuid });
     }
     out
 }
@@ -222,6 +224,7 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
                     strength,
                     security: security(u("Flags"), u("WpaFlags"), u("RsnFlags")),
                     saved: false,
+                    uuid: String::new(),
                     active: is_active,
                 };
                 match by_ssid.get_mut(&net.ssid) {
@@ -243,7 +246,9 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
             }
             let mut nets: Vec<Network> = Vec::new();
             for (ssid, (mut net, path)) in by_ssid {
-                net.saved = st.saved.iter().any(|s| s.ssid == ssid);
+                let saved = st.saved.iter().find(|s| s.ssid == ssid);
+                net.saved = saved.is_some();
+                net.uuid = saved.map(|s| s.uuid.clone()).unwrap_or_default();
                 st.aps.insert(ssid.clone(), path);
                 st.security.insert(ssid, net.security);
                 nets.push(net);
@@ -254,16 +259,96 @@ pub async fn wifi(conn: &Connection, full: bool) -> (Option<Wifi>, NmState) {
             if std::env::var_os("RTSHELL_FAKE_NETWORKS").is_some() {
                 // UI tests only: entries that are not really there (never tap Connect on them).
                 for (ssid, strength, security) in [("Test WPA2", 45, Security::Psk), ("Test Open", 30, Security::Open), ("Test Enterprise", 15, Security::Unsupported)] {
-                    nets.push(Network { ssid: ssid.into(), strength, security, saved: false, active: false });
+                    nets.push(Network { ssid: ssid.into(), strength, security, ..Network::default() });
                 }
             }
             w.networks = nets;
+            if link == Link::Connected
+                && let Ok(ip) = dev.get_property::<OwnedObjectPath>("Ip4Config").await
+                && ip.as_str() != "/"
+            {
+                st.paths.push(ip.as_str().to_string());
+                let mut d = ip4(conn, ip.as_str()).await;
+                d.mac = wl.get_property::<String>("HwAddress").await.unwrap_or_default();
+                d.mbit = wl.get_property::<u32>("Bitrate").await.unwrap_or(0) / 1000;
+                (d.uuid, d.manual) = profile(conn, &dev).await;
+                w.details = Some(d);
+            }
         }
         st.device = Some(d);
         return (Some(w), st);
     }
     debug!("services: no Wi-Fi device");
     (None, st)
+}
+
+/// The first wired device, and the objects whose changes matter for it.
+pub async fn ethernet(conn: &Connection) -> (Option<Ethernet>, Vec<String>) {
+    let mut paths = Vec::new();
+    let Ok(nm) = proxy(conn, NM, "/org/freedesktop/NetworkManager", NM).await else { return (None, paths) };
+    let devices: Vec<OwnedObjectPath> = nm.call("GetDevices", &()).await.unwrap_or_default();
+    for d in devices {
+        let Ok(dev) = proxy(conn, NM, d.as_str(), "org.freedesktop.NetworkManager.Device").await else { continue };
+        // NM_DEVICE_TYPE_ETHERNET
+        if dev.get_property::<u32>("DeviceType").await.ok() != Some(1) {
+            continue;
+        }
+        paths.push(d.as_str().to_string());
+        let link = match dev.get_property::<u32>("State").await.unwrap_or(0) {
+            100 => Link::Connected,
+            40..=90 => Link::Connecting,
+            _ => Link::Disconnected,
+        };
+        let mut e = Ethernet { link, details: None };
+        if link == Link::Connected
+            && let Ok(ip) = dev.get_property::<OwnedObjectPath>("Ip4Config").await
+            && ip.as_str() != "/"
+        {
+            paths.push(ip.as_str().to_string());
+            let mut details = ip4(conn, ip.as_str()).await;
+            if let Ok(wired) = proxy(conn, NM, d.as_str(), "org.freedesktop.NetworkManager.Device.Wired").await {
+                details.mac = wired.get_property::<String>("HwAddress").await.unwrap_or_default();
+                details.mbit = wired.get_property::<u32>("Speed").await.unwrap_or(0);
+            }
+            (details.uuid, details.manual) = profile(conn, &dev).await;
+            e.details = Some(details);
+        }
+        return (Some(e), paths);
+    }
+    (None, paths)
+}
+
+/// The device's saved connection: its UUID, and whether IPv4 is set by hand.
+async fn profile(conn: &Connection, dev: &Proxy<'_>) -> (String, bool) {
+    let none = (String::new(), false);
+    let Ok(active) = dev.get_property::<OwnedObjectPath>("ActiveConnection").await else { return none };
+    let Ok(a) = proxy(conn, NM, active.as_str(), "org.freedesktop.NetworkManager.Connection.Active").await else { return none };
+    let uuid = a.get_property::<String>("Uuid").await.unwrap_or_default();
+    let Ok(path) = a.get_property::<OwnedObjectPath>("Connection").await else { return (uuid, false) };
+    let Ok(c) = proxy(conn, NM, path.as_str(), "org.freedesktop.NetworkManager.Settings.Connection").await else { return (uuid, false) };
+    let settings = c.call::<_, _, HashMap<String, Props>>("GetSettings", &()).await.unwrap_or_default();
+    let manual = settings.get("ipv4").and_then(|s| s.get("method")).and_then(|v| v.downcast_ref::<String>().ok()).is_some_and(|m| m == "manual");
+    (uuid, manual)
+}
+
+/// The addresses of an NM IP4Config object.
+async fn ip4(conn: &Connection, path: &str) -> Details {
+    let mut d = Details::default();
+    let Ok(p) = proxy(conn, NM, path, "org.freedesktop.NetworkManager.IP4Config").await else { return d };
+    let entries = |v: Vec<Props>| -> Vec<(String, u32)> {
+        v.iter()
+            .filter_map(|e| {
+                let address = e.get("address")?.downcast_ref::<String>().ok()?;
+                Some((address, e.get("prefix").and_then(|v| v.downcast_ref::<u32>().ok()).unwrap_or(0)))
+            })
+            .collect()
+    };
+    if let Some((a, prefix)) = entries(p.get_property::<Vec<Props>>("AddressData").await.unwrap_or_default()).into_iter().next() {
+        d.address = format!("{a}/{prefix}");
+    }
+    d.gateway = p.get_property::<String>("Gateway").await.unwrap_or_default();
+    d.dns = entries(p.get_property::<Vec<Props>>("NameserverData").await.unwrap_or_default()).into_iter().map(|(a, _)| a).collect();
+    d
 }
 
 /// The accelerometer orientation (None without iio-sensor-proxy or an accelerometer).
@@ -285,14 +370,18 @@ pub async fn bluetooth(conn: &Connection) -> Option<Bluetooth> {
         objects.iter().filter_map(|(path, ifs)| ifs.get("org.bluez.Adapter1").map(|p| (path, p))).collect();
     adapters.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     let (adapter_path, adapter) = adapters.first()?;
-    let mut devices: Vec<BtDevice> = objects
-        .iter()
-        .filter_map(|(path, ifs)| ifs.get("org.bluez.Device1").map(|p| (path, p)))
-        .filter(|(_, p)| flag(p, "Paired"))
-        .map(|(path, p)| BtDevice { path: path.as_str().to_string(), name: text(p, "Alias"), icon: text(p, "Icon"), connected: flag(p, "Connected") })
-        .collect();
-    devices.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    Some(Bluetooth { adapter: adapter_path.as_str().to_string(), powered: flag(adapter, "Powered"), devices, failed: None })
+    let list = |paired: bool| -> Vec<BtDevice> {
+        let mut devices: Vec<BtDevice> = objects
+            .iter()
+            .filter_map(|(path, ifs)| ifs.get("org.bluez.Device1").map(|p| (path, p)))
+            // Unpaired: only devices in range (RSSI) that say their name (no bare addresses).
+            .filter(|(_, p)| flag(p, "Paired") == paired && (paired || (p.contains_key("Name") && p.contains_key("RSSI"))))
+            .map(|(path, p)| BtDevice { path: path.as_str().to_string(), name: text(p, "Alias"), icon: text(p, "Icon"), connected: flag(p, "Connected") })
+            .collect();
+        devices.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        devices
+    };
+    Some(Bluetooth { adapter: adapter_path.as_str().to_string(), powered: flag(adapter, "Powered"), devices: list(true), found: list(false), ..Bluetooth::default() })
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ use smithay::reexports::calloop::ping::Ping;
 use tracing::{debug, info, warn};
 use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Proxy, message::Type as MsgType, proxy::CacheProperties};
 
+mod agent;
 mod audio;
 pub mod auth;
 pub mod greetd;
@@ -105,6 +106,31 @@ pub struct Wifi {
     pub networks: Vec<Network>,
     /// A connection the shell started and its outcome (until the next one).
     pub join: Option<Join>,
+    /// Addresses of the connection in use (None unless connected).
+    pub details: Option<Details>,
+}
+
+/// The first wired adapter (the Surface only has one with a USB adapter plugged in).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ethernet {
+    pub link: Link,
+    /// Addresses of the connection in use (None unless connected).
+    pub details: Option<Details>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Details {
+    /// "192.168.1.20/24".
+    pub address: String,
+    pub gateway: String,
+    pub dns: Vec<String>,
+    /// The adapter's MAC address.
+    pub mac: String,
+    /// Link speed in Mbit/s (0 = unknown).
+    pub mbit: u32,
+    /// The saved connection in use (for `nmcli`), and whether its IPv4 settings are typed in by hand.
+    pub uuid: String,
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +151,8 @@ pub struct Network {
     pub security: Security,
     /// NetworkManager has a saved connection for it (connects without asking for the password).
     pub saved: bool,
+    /// That connection's UUID ("" if not saved).
+    pub uuid: String,
     /// In use (or being joined).
     pub active: bool,
 }
@@ -161,8 +189,27 @@ pub struct Bluetooth {
     pub powered: bool,
     /// Paired devices, connected ones first.
     pub devices: Vec<BtDevice>,
-    /// The device whose last Connect/Disconnect failed (until the next command).
+    /// The device whose last Connect/Disconnect/pairing failed (until the next command).
     pub failed: Option<String>,
+    /// Named devices in range that are not paired (only filled while searching, `Command::BtDiscover`).
+    pub found: Vec<BtDevice>,
+    /// The device being paired.
+    pub pairing: Option<String>,
+    /// The code to type on the device being paired (keyboards).
+    pub code: Option<String>,
+    /// What the device being paired wants from the user (`Command::BtAnswer`).
+    pub request: Option<BtRequest>,
+}
+
+/// A question BlueZ asks while pairing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BtRequest {
+    /// Enter the device's PIN (older devices; often 0000 or 1234).
+    Pin,
+    /// Enter the number the device shows.
+    Passkey,
+    /// Does the device show this number?
+    Confirm(String),
 }
 
 /// Output volume of the default audio sink.
@@ -180,6 +227,7 @@ pub struct Sys {
     /// 0-1 of the backlight's maximum.
     pub brightness: Option<f32>,
     pub wifi: Option<Wifi>,
+    pub ethernet: Option<Ethernet>,
     pub bluetooth: Option<Bluetooth>,
     /// iio-sensor-proxy's accelerometer orientation ("normal", "left-up", "right-up", "bottom-up",
     /// "undefined"); None = no accelerometer. Only updated while claimed (`Command::Accelerometer(true)`).
@@ -188,7 +236,7 @@ pub struct Sys {
     pub volume: Option<Volume>,
 }
 
-/// A Wi-Fi password on its way to NetworkManager. `Debug` never shows it (commands are logged), and the
+/// A Wi-Fi password on its way to NetworkManager, or a Bluetooth PIN on its way to BlueZ. `Debug` never shows it (commands are logged), and the
 /// text is overwritten when it is dropped. Nothing reads a password back from NetworkManager.
 pub struct Secret(String);
 
@@ -243,6 +291,12 @@ pub enum Command {
     SetBluetooth(bool),
     /// Connect (true) or disconnect a paired device (its object path).
     BtConnect(String, bool),
+    /// Start or stop searching for devices.
+    BtDiscover(bool),
+    /// Pair with a found device (its object path), trust it and connect.
+    BtPair(String),
+    /// Answer `Bluetooth::request`: the PIN or passkey, anything for yes, None to refuse.
+    BtAnswer(Option<Secret>),
     /// Claim (true) or release iio-sensor-proxy's accelerometer (it only reads the sensor while claimed).
     Accelerometer(bool),
     /// Output volume 0-1 (several in a row are merged: only the last is applied).
@@ -501,12 +555,17 @@ const NET_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long after a scan request (Networks page opened) every NM signal re-reads at once.
 const NET_LIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Signals that may wait while the loop is busy (see `signals`).
+const SIGNAL_QUEUE: usize = 4096;
+
 /// Give up on a join that neither connects nor fails within this.
 const JOIN_TIMEOUT_S: u64 = 60;
 
 async fn signals(conn: &Connection, svc: Svc, sender: &'static str, interface: &'static str) -> zbus::Result<BoxStream<'static, Ev>> {
     let rule = MatchRule::builder().msg_type(MsgType::Signal).sender(sender).interface(interface).build()?;
-    let stream = MessageStream::for_match_rule(rule, conn, None).await?;
+    // A full queue stops the connection's reader, and then no method reply arrives either: the loop would hang
+    // in a refresh while a reconnect or a device search floods it with signals. The default holds only 64.
+    let stream = MessageStream::for_match_rule(rule, conn, std::num::NonZeroUsize::new(SIGNAL_QUEUE)).await?;
     Ok(stream
         .map(move |m| {
             let path = m.ok().and_then(|m| m.header().path().map(|p| p.to_string()));
@@ -538,6 +597,12 @@ struct Ctx {
     joining: Option<Joining>,
     join: Option<Join>,
     bt_failed: Option<String>,
+    bt_pairing: Option<String>,
+    bt_code: Option<String>,
+    /// The open question and the call to reply to.
+    bt_ask: Option<(BtRequest, zbus::Message)>,
+    /// The pairing agent's connection (made at the first pairing).
+    agent: Option<Connection>,
     notify: Option<notify::Server>,
     /// Low-battery level last notified (see `low_level`).
     low: u8,
@@ -606,6 +671,10 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
         joining: None,
         join: None,
         bt_failed: None,
+        bt_pairing: None,
+        bt_code: None,
+        bt_ask: None,
+        agent: None,
         notify,
         low: 0,
         notes_out: Vec::new(),
@@ -678,6 +747,20 @@ async fn run(shared: Arc<Shared>, ping: Ping) -> zbus::Result<()> {
                         cmds.pop();
                     }
                     cmds.push(c);
+                }
+                Ev::Call(msg) if agent::is_ours(&msg) => {
+                    if let Some(conn) = ctx.agent.as_ref()
+                        && let Some(event) = agent::handle(conn, &msg, ctx.bt_pairing.as_deref()).await
+                    {
+                        match event {
+                            agent::Event::Code(code) => ctx.bt_code = Some(code),
+                            agent::Event::Ask(request, call) => ctx.bt_ask = Some((request, call)),
+                            agent::Event::Cancelled => ctx.bt_ask = None,
+                        }
+                        if !dirty.contains(&Svc::Bluetooth) {
+                            dirty.push(Svc::Bluetooth);
+                        }
+                    }
                 }
                 Ev::Call(msg) => {
                     if let Some(n) = ctx.notify.as_mut()
@@ -901,6 +984,9 @@ impl Ctx {
                 self.nm = nm;
                 self.watch_join().await;
                 self.nm_paths = self.nm.paths.clone();
+                let (ethernet, paths) = read::ethernet(&self.conn).await;
+                self.sys.ethernet = ethernet;
+                self.nm_paths.extend(paths);
                 if let Some(a) = self.joining.as_ref().and_then(|j| j.active.as_ref()) {
                     self.nm_paths.push(a.as_str().to_string());
                 }
@@ -913,6 +999,9 @@ impl Ctx {
             Svc::Bluetooth => {
                 self.sys.bluetooth = read::bluetooth(&self.conn).await.map(|mut b| {
                     b.failed = self.bt_failed.clone();
+                    b.pairing = self.bt_pairing.clone();
+                    b.code = self.bt_code.clone();
+                    b.request = self.bt_ask.as_ref().map(|a| a.0.clone());
                     b
                 })
             }
@@ -985,6 +1074,11 @@ impl Ctx {
     fn done(&mut self, done: Done) {
         match done {
             Done::BtConnect { path, ok } => {
+                if self.bt_pairing.as_ref() == Some(&path) {
+                    self.bt_pairing = None;
+                    self.bt_code = None;
+                    self.bt_ask = None;
+                }
                 if !ok {
                     self.bt_failed = Some(path);
                 }
@@ -1127,6 +1221,51 @@ impl Ctx {
                         Ev::Done(Svc::Bluetooth, Done::BtConnect { path, ok: res.is_ok() })
                     };
                     streams.push(futures_util::stream::once(fut).boxed());
+                    Ok(Some(Svc::Bluetooth))
+                }
+                Command::BtDiscover(on) => {
+                    let Some(adapter) = self.sys.bluetooth.as_ref().map(|b| b.adapter.clone()) else { return Ok(None) };
+                    let p = proxy(&self.conn, BLUEZ, adapter.as_str(), "org.bluez.Adapter1").await?;
+                    p.call::<_, _, ()>(if on { "StartDiscovery" } else { "StopDiscovery" }, &()).await?;
+                    Ok(Some(Svc::Bluetooth))
+                }
+                Command::BtPair(path) => {
+                    // One at a time.
+                    if self.bt_pairing.is_some() {
+                        return Ok(None);
+                    }
+                    if self.agent.is_none() {
+                        let conn = agent::start().await?;
+                        streams.push(
+                            MessageStream::from(&conn)
+                                .filter_map(|m| futures_util::future::ready(m.ok().filter(agent::is_ours).map(Ev::Call)))
+                                .boxed(),
+                        );
+                        self.agent = Some(conn);
+                    }
+                    let Some(conn) = self.agent.clone() else { return Ok(None) };
+                    self.bt_failed = None;
+                    self.bt_pairing = Some(path.clone());
+                    let fut = async move {
+                        let res: zbus::Result<()> = async {
+                            let dev = proxy(&conn, BLUEZ, path.as_str(), "org.bluez.Device1").await?;
+                            dev.call::<_, _, ()>("Pair", &()).await?;
+                            dev.set_property("Trusted", true).await?;
+                            dev.call::<_, _, ()>("Connect", &()).await
+                        }
+                        .await;
+                        if let Err(err) = &res {
+                            warn!(%err, "bluetooth: pairing failed");
+                        }
+                        Ev::Done(Svc::Bluetooth, Done::BtConnect { path, ok: res.is_ok() })
+                    };
+                    streams.push(futures_util::stream::once(fut).boxed());
+                    Ok(Some(Svc::Bluetooth))
+                }
+                Command::BtAnswer(value) => {
+                    if let (Some(conn), Some((request, call))) = (self.agent.as_ref(), self.bt_ask.take()) {
+                        agent::answer(conn, &call, &request, value.as_ref()).await;
+                    }
                     Ok(Some(Svc::Bluetooth))
                 }
                 Command::Accelerometer(on) => {

@@ -56,7 +56,7 @@ A shell alone doesn't get a Surface RT to boot Linux, so this repository has the
 - **Keyboards:** built-in on-screen keyboard; Type Cover shortcuts (Super for Home, Alt+Tab, Super+A, Super+I, ...).
 - **Session:** lock screen and login screen (greetd) in the same style, idle dim/blank/sleep, power button = sleep.
   Login to Home takes about 2 s.
-- **Settings app:** light/dark, accent colour, wallpaper, keyboard layout, touch, power, default apps.
+- **Settings app:** Wi-Fi, Bluetooth, light/dark, accent colour, wallpaper, keyboard layout, touch, power, default apps.
 - **Themes:** every colour, size and motion value comes from a theme file that reloads live. The default look follows the
   Windows 8/RT layout, without Microsoft artwork or fonts. `style = "ipad"` switches to pages of app icons with a dock.
 - **Apps:** Wayland and, through Xwayland, X11. Screenshots with Power + Volume down or Super+Shift+S.

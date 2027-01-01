@@ -6,7 +6,8 @@
 //! Each page is a list of groups, each a label and a row (or grid) of choices. A choice writes config.toml
 //! through `config::edit` (comments kept) and then sends `Request::ConfigChanged` so the core applies it;
 //! theme, accent and wallpaper reach the UI through the existing config watcher. The default browser goes
-//! through `xdg-mime` (`~/.config/mimeapps.list`). Nothing here reads or shows secrets.
+//! through `xdg-mime` (`~/.config/mimeapps.list`). The Network page talks to the services thread instead
+//! (`services::Command`); a typed Wi-Fi password is shown as bullets, goes to NetworkManager once and is wiped.
 
 use std::{
     path::{Path, PathBuf},
@@ -17,7 +18,11 @@ use std::{
 use smithay::{input::keyboard::keysyms as k, reexports::calloop::ping::Ping};
 use tracing::{info, warn};
 
-use super::{Align, Layout, Node, NodeId, Paint, Size, Tree, shell::Scene};
+use super::{
+    Align, Layout, Node, NodeId, Paint, Size, Tree,
+    control::{PSK_MIN, edit_password, needs_password, signal_icon, wipe},
+    shell::Scene,
+};
 use crate::{
     apps::desktop::DesktopApp,
     config::{
@@ -26,6 +31,7 @@ use crate::{
     },
     overlay::{CANCEL_ALL, KeyEvent, Phase, PointerEvent, Request},
     render::{batch::Rgba, text::TextStyle},
+    services::{Bluetooth, BtRequest, Command, Details, Ethernet, JoinState, Link, Network, Secret, Security, Services, Wifi},
     theme::{Color, Theme},
 };
 
@@ -38,6 +44,9 @@ const MAX_LOCK_WALLPAPERS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    Network,
+    Wifi,
+    Bluetooth,
     Personalize,
     Lock,
     Keyboard,
@@ -47,11 +56,14 @@ pub enum Page {
     About,
 }
 
-const PAGES: [Page; 7] = [Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
+const PAGES: [Page; 10] = [Page::Network, Page::Wifi, Page::Bluetooth, Page::Personalize, Page::Lock, Page::Keyboard, Page::Touch, Page::Power, Page::Apps, Page::About];
 
 impl Page {
     fn title(self) -> &'static str {
         match self {
+            Page::Network => "Network",
+            Page::Wifi => "Wi-Fi",
+            Page::Bluetooth => "Bluetooth",
             Page::Personalize => "Personalize",
             Page::Lock => "Lock screen",
             Page::Keyboard => "Keyboard",
@@ -71,6 +83,187 @@ enum Act {
     Browser(String),
     /// Restart rtshell (a second tap confirms: open apps close).
     Restart,
+    Net(NetAct),
+}
+
+/// The Network page: the saved connections, one connection's properties, and its IPv4 form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum NetView {
+    #[default]
+    List,
+    Connection,
+    Ip,
+}
+
+impl NetView {
+    fn title(self) -> &'static str {
+        match self {
+            NetView::List => "Connections",
+            NetView::Connection => "Properties",
+            NetView::Ip => "IP settings",
+        }
+    }
+}
+
+/// What a choice on the Network page does.
+#[derive(Debug, Clone, PartialEq)]
+enum NetAct {
+    View(NetView),
+    Wifi(bool),
+    /// Expand a network (or close it again).
+    Select(String),
+    Connect,
+    Disconnect,
+    Bluetooth(bool),
+    /// Connect (true) or disconnect a paired device (its object path).
+    Device(String, bool),
+    Pair(String),
+    /// The box for a pairing PIN or passkey, its Pair button (or Yes), and Cancel (or No).
+    PinField,
+    PinSubmit,
+    PinCancel,
+    /// Automatic (false) or manual addresses in the IP form.
+    IpMethod(bool),
+    IpField(usize),
+    IpSave,
+    /// Open a saved connection's properties (UUID).
+    Properties(String),
+    AutoConnect(bool),
+    Metered(bool),
+    Delete,
+}
+
+/// The IPv4 form: what is typed, before it is saved.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct IpForm {
+    uuid: String,
+    manual: bool,
+    /// Address with prefix length, gateway, DNS servers.
+    fields: [String; 3],
+    focus: usize,
+}
+
+const IP_FIELDS: [&str; 3] = ["IP address / prefix", "Gateway", "DNS servers"];
+/// Shown in an empty field: only numbers can be typed, and this is their shape.
+const IP_EXAMPLES: [&str; 3] = ["192.168.1.20/24", "192.168.1.1", "192.168.1.1, 1.1.1.1"];
+
+impl IpForm {
+    fn new(p: &Profile) -> IpForm {
+        IpForm { uuid: p.uuid.clone(), manual: p.manual, fields: [p.address.clone(), p.gateway.clone(), p.dns.clone()], focus: 0 }
+    }
+
+    /// The `nmcli connection modify` properties, or what is wrong with the input.
+    fn properties(&self) -> Result<Vec<(&'static str, String)>, &'static str> {
+        let props = |method: &str, address: String, gateway: String, dns: String| {
+            Ok(vec![("ipv4.method", method.into()), ("ipv4.addresses", address), ("ipv4.gateway", gateway), ("ipv4.dns", dns)])
+        };
+        if !self.manual {
+            return props("auto", String::new(), String::new(), String::new());
+        }
+        let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().is_ok();
+        let [address, gateway, dns] = self.fields.each_ref().map(|f| f.trim());
+        if !address.split_once('/').is_some_and(|(a, p)| ip(a) && p.parse::<u8>().is_ok_and(|p| (1..=32).contains(&p))) {
+            return Err("The IP address needs a prefix length, like 192.168.1.20/24.");
+        }
+        if !gateway.is_empty() && !ip(gateway) {
+            return Err("The gateway is not an IP address.");
+        }
+        let servers: Vec<&str> = dns.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+        if !servers.iter().all(|s| ip(s)) {
+            return Err("A DNS server is not an IP address.");
+        }
+        props("manual", address.into(), gateway.into(), servers.join(","))
+    }
+}
+
+/// A saved connection, as `nmcli` reports it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Profile {
+    uuid: String,
+    name: String,
+    autoconnect: bool,
+    metered: bool,
+    manual: bool,
+    /// IPv4 address with prefix, gateway and DNS servers as typed in (empty when automatic).
+    address: String,
+    gateway: String,
+    dns: String,
+}
+
+const PROFILE_FIELDS: &str = "connection.id,connection.autoconnect,connection.metered,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns";
+
+impl Profile {
+    /// From `nmcli -g PROFILE_FIELDS`: one line per field, in that order.
+    fn parse(uuid: &str, out: &str) -> Profile {
+        let mut lines = out.lines().map(str::trim);
+        let mut next = || lines.next().unwrap_or_default().to_string();
+        let name = next();
+        let autoconnect = next() == "yes";
+        let metered = next() == "yes";
+        let manual = next() == "manual";
+        // The form edits one address.
+        let address = next().split(',').next().unwrap_or_default().to_string();
+        Profile { uuid: uuid.into(), name, autoconnect, metered, manual, address, gateway: next(), dns: next() }
+    }
+}
+
+/// Run `nmcli`; its output, or what it complained about.
+fn nmcli(args: &[&str]) -> Result<String, String> {
+    match std::process::Command::new("nmcli").args(args).output() {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(err) => Err(format!("nmcli: {err}")),
+    }
+}
+
+/// Change a saved connection; `reconnect` brings it up again so new addresses apply. `nmcli` keeps the
+/// connection's password, which a plain D-Bus `Update` would need read back.
+fn modify(uuid: &str, props: &[(&str, String)], reconnect: bool) -> Result<(), String> {
+    let mut args = vec!["connection", "modify", "uuid", uuid];
+    for (key, value) in props {
+        args.extend([*key, value.as_str()]);
+    }
+    nmcli(&args)?;
+    if reconnect {
+        nmcli(&["--wait", "20", "connection", "up", "uuid", uuid])?;
+    }
+    Ok(())
+}
+
+fn load_profile(uuid: &str) -> Result<Profile, String> {
+    nmcli(&["--escape", "no", "-g", PROFILE_FIELDS, "connection", "show", "uuid", uuid]).map(|out| Profile::parse(uuid, &out))
+}
+
+/// A saved wired or Wi-Fi connection.
+#[derive(Debug, Clone, PartialEq)]
+struct Saved {
+    uuid: String,
+    name: String,
+    wired: bool,
+}
+
+/// From `nmcli -g UUID,TYPE,NAME connection show`; other kinds (bridges, loopback) are left out.
+fn parse_connections(out: &str) -> Vec<Saved> {
+    out.lines()
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, ':');
+            let (uuid, kind, name) = (parts.next()?, parts.next()?, parts.next()?);
+            let wired = match kind {
+                "802-3-ethernet" => true,
+                "802-11-wireless" => false,
+                _ => return None,
+            };
+            Some(Saved { uuid: uuid.into(), name: name.into(), wired })
+        })
+        .collect()
+}
+
+/// What an `nmcli` thread brings back.
+enum Job {
+    Profile(Result<Profile, String>),
+    Connections(Result<String, String>),
+    Saved(Result<(), String>),
+    Deleted(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +273,14 @@ enum Look {
     Swatch(Option<Color>),
     /// A wallpaper thumbnail (None = no image: the theme gradient).
     Thumb(Option<PathBuf>),
+    /// A full-width list row: icon, label, status at the right.
+    Row { icon: String, status: String },
+    /// The password box (the label is what it shows).
+    Field,
+    /// A form line: the label, and what is typed at its right.
+    Input(String),
+    /// A line of facts (the label is the name), not a button.
+    Info(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,12 +336,49 @@ pub struct Settings {
     apps: Arc<Mutex<Option<AppScan>>>,
     scanning: bool,
     ping: Ping,
+    services: Option<Services>,
+    /// The services snapshot the Network page was built from.
+    generation: u64,
+    wifi: Option<Wifi>,
+    ethernet: Option<Ethernet>,
+    bluetooth: Option<Bluetooth>,
+    view: NetView,
+    ip: IpForm,
+    /// Results of the `nmcli` threads, oldest first.
+    jobs: Arc<Mutex<Vec<Job>>>,
+    /// The connection whose properties are shown (None until `nmcli` answered).
+    profile: Option<Profile>,
+    profile_uuid: String,
+    connections: Vec<Saved>,
+    /// A Bluetooth device search is running for this page.
+    discovering: bool,
+    /// The expanded network.
+    sel: Option<String>,
+    /// The password being typed for `sel` (never logged or drawn; wiped when dropped from here).
+    pw: String,
+    /// A Bluetooth PIN or passkey being typed.
+    pin: String,
     /// Rebuild the tree before the next frame.
     dirty: bool,
 }
 
 fn text(s: &str, size: f32, weight: u16, color: Rgba) -> Paint {
     Paint::Text { text: s.into(), style: TextStyle { size, weight, ..TextStyle::default() }, color, wrap: false, layout: None }
+}
+
+/// A box for typed text. `focused` = typing goes here: an accent border and a cursor.
+fn text_box(tree: &mut Tree, parent: NodeId, theme: &Theme, value: &str, placeholder: &str, focused: bool) {
+    let t = &theme.settings;
+    let border = if focused { or_accent(&t.chip_selected, theme) } else { t.chip_fill.premultiplied() };
+    let frame = tree.add(parent, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(2.0).paint(Paint::Rect { color: border, radius: t.chip_radius }));
+    let inner = tree.add(frame, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).padding(t.label_gap).paint(Paint::Rect { color: t.fill.premultiplied(), radius: t.chip_radius }).clip());
+    let cursor = if focused { "|" } else { "" };
+    let (shown, color) = if value.is_empty() && !placeholder.is_empty() {
+        (format!("{cursor} {placeholder}"), t.text_dim.premultiplied())
+    } else {
+        (format!("{value}{cursor}"), t.text.premultiplied())
+    };
+    tree.add(inner, Node::new().align(Align::Start, Align::Center).paint(text(&shown, t.label_size, theme.font.weight_body, color)));
 }
 
 /// A colour token that may be empty (= the accent).
@@ -264,6 +502,21 @@ impl Settings {
             apps: Arc::new(Mutex::new(None)),
             scanning: false,
             ping,
+            services: None,
+            generation: 0,
+            wifi: None,
+            ethernet: None,
+            bluetooth: None,
+            view: NetView::default(),
+            discovering: false,
+            ip: IpForm::default(),
+            jobs: Arc::new(Mutex::new(Vec::new())),
+            profile: None,
+            profile_uuid: String::new(),
+            connections: Vec::new(),
+            sel: None,
+            pw: String::new(),
+            pin: String::new(),
             dirty: true,
         };
         s.build();
@@ -280,8 +533,12 @@ impl Settings {
         if open {
             self.config = Config::load_quiet(self.config_path.clone());
             self.status = None;
+            self.view = NetView::default();
             self.show_page(self.page);
+        } else {
+            self.select(None);
         }
+        self.sync_discovery();
         self.touch = None;
     }
 
@@ -294,8 +551,465 @@ impl Settings {
         self.open || self.o > 0.0
     }
 
+    /// System services for the Network page.
+    pub fn set_services(&mut self, services: Services) {
+        self.services = Some(services);
+    }
+
+    /// The password box is on screen (the on-screen keyboard comes up for it).
+    pub fn text_field(&self) -> bool {
+        self.open
+            && match self.page {
+                Page::Wifi => self.password_network().is_some(),
+                Page::Network => self.view == NetView::Ip && self.ip.manual,
+                Page::Bluetooth => matches!(self.pairing_request(), Some(BtRequest::Pin | BtRequest::Passkey)),
+                _ => false,
+            }
+    }
+
+    fn send(&self, cmd: Command) {
+        if let Some(s) = &self.services {
+            s.send(cmd);
+        }
+    }
+
+    fn read_services(&mut self) {
+        let Some(s) = &self.services else { return };
+        let (generation, sys) = s.snapshot();
+        let was_on = self.wifi.as_ref().is_some_and(|w| w.enabled);
+        self.generation = generation;
+        self.wifi = sys.wifi;
+        self.ethernet = sys.ethernet;
+        self.bluetooth = sys.bluetooth;
+        if self.pairing_request().is_none() {
+            self.pin.clear();
+        }
+        if !was_on && self.wifi.as_ref().is_some_and(|w| w.enabled) && self.page == Page::Wifi {
+            self.send(Command::WifiScan);
+        }
+        self.sync_discovery();
+    }
+
+    /// Search for Bluetooth devices only while their view is on screen.
+    fn sync_discovery(&mut self) {
+        let shown = self.open && self.page == Page::Bluetooth;
+        let want = shown && self.bluetooth.as_ref().is_some_and(|b| b.powered);
+        if want != self.discovering {
+            self.discovering = want;
+            self.send(Command::BtDiscover(want));
+        }
+    }
+
+    fn pairing_request(&self) -> Option<&BtRequest> {
+        self.bluetooth.as_ref()?.request.as_ref()
+    }
+
+    /// Reply to what the device asks while pairing.
+    fn answer_pairing(&mut self, yes: bool) {
+        let typed = matches!(self.pairing_request(), Some(BtRequest::Pin | BtRequest::Passkey));
+        if yes && typed && self.pin.is_empty() {
+            return;
+        }
+        let pin = std::mem::take(&mut self.pin);
+        self.send(Command::BtAnswer(yes.then(|| Secret::new(pin))));
+    }
+
+    fn selected_network(&self) -> Option<&Network> {
+        let w = self.wifi.as_ref()?;
+        if !w.enabled {
+            return None;
+        }
+        w.networks.iter().find(|n| Some(&n.ssid) == self.sel.as_ref())
+    }
+
+    fn joining(&self, ssid: &str) -> Option<JoinState> {
+        self.wifi.as_ref()?.join.as_ref().filter(|j| j.ssid == ssid).map(|j| j.state)
+    }
+
+    fn connecting(&self, n: &Network) -> bool {
+        self.joining(&n.ssid) == Some(JoinState::Connecting) || (n.active && self.wifi.as_ref().is_some_and(|w| w.link == Link::Connecting))
+    }
+
+    /// The expanded network, if it is waiting for a password.
+    fn password_network(&self) -> Option<&Network> {
+        self.selected_network().filter(|n| needs_password(n) && !self.connecting(n))
+    }
+
+    /// Expand a network (or none); any password typed so far is wiped.
+    fn select(&mut self, ssid: Option<String>) {
+        wipe(&mut self.pw);
+        self.sel = ssid;
+    }
+
+    /// The Connect button (or Return in the password box).
+    fn connect(&mut self) {
+        let Some(n) = self.selected_network().cloned() else { return };
+        if n.security == Security::Unsupported {
+            return;
+        }
+        let psk = if needs_password(&n) {
+            if self.pw.len() < PSK_MIN {
+                return;
+            }
+            // Moves the buffer: no copy of the password stays here.
+            Some(Secret::new(std::mem::take(&mut self.pw)))
+        } else {
+            None
+        };
+        info!(ssid = %n.ssid, new = psk.is_some(), "settings: connect");
+        self.send(Command::WifiConnect { ssid: n.ssid, psk });
+    }
+
+    fn net_act(&mut self, act: NetAct) {
+        match act {
+            NetAct::View(view) => self.show_view(view),
+            NetAct::Wifi(on) => {
+                self.select(None);
+                self.send(Command::SetWifi(on));
+            }
+            NetAct::Select(ssid) => {
+                let next = (self.sel.as_ref() != Some(&ssid)).then_some(ssid);
+                self.select(next);
+            }
+            NetAct::Connect => self.connect(),
+            NetAct::Disconnect => self.send(Command::WifiDisconnect),
+            NetAct::Bluetooth(on) => self.send(Command::SetBluetooth(on)),
+            NetAct::Device(path, connect) => self.send(Command::BtConnect(path, connect)),
+            NetAct::Pair(path) => self.send(Command::BtPair(path)),
+            NetAct::PinField => {}
+            NetAct::PinSubmit => self.answer_pairing(true),
+            NetAct::PinCancel => self.answer_pairing(false),
+            NetAct::IpMethod(manual) => self.ip.manual = manual,
+            NetAct::IpField(i) => self.ip.focus = i,
+            NetAct::IpSave => self.save_ip(),
+            NetAct::Properties(uuid) => {
+                self.profile = None;
+                self.profile_uuid = uuid;
+                self.show_view(NetView::Connection);
+                self.load_profile();
+            }
+            NetAct::AutoConnect(on) => self.set_property("connection.autoconnect", on),
+            NetAct::Metered(on) => self.set_property("connection.metered", on),
+            NetAct::Delete => {
+                info!("settings: forget connection");
+                let uuid = self.profile_uuid.clone();
+                self.run(move || Job::Deleted(nmcli(&["connection", "delete", "uuid", &uuid])));
+            }
+        }
+    }
+
+    fn details(&self, wired: bool) -> Option<&Details> {
+        if wired { self.ethernet.as_ref()?.details.as_ref() } else { self.wifi.as_ref()?.details.as_ref() }
+    }
+
+    fn save_ip(&mut self) {
+        let props = match self.ip.properties() {
+            Ok(p) => p,
+            Err(wrong) => {
+                self.status = Some(wrong.into());
+                return;
+            }
+        };
+        info!(manual = self.ip.manual, "settings: IP settings");
+        self.status = Some("Saving…".into());
+        let uuid = self.ip.uuid.clone();
+        // Only the connection in use is reconnected: saving another one must not switch to it.
+        let active = self.in_use(&uuid).is_some();
+        self.run(move || Job::Saved(modify(&uuid, &props, active)));
+    }
+
+    /// Do `job` on a thread (`nmcli` takes a while); its result arrives in `poll`.
+    fn run(&mut self, job: impl FnOnce() -> Job + Send + 'static) {
+        let (slot, ping) = (self.jobs.clone(), self.ping.clone());
+        let spawned = std::thread::Builder::new().name("nmcli".into()).spawn(move || {
+            let done = job();
+            slot.lock().unwrap().push(done);
+            ping.ping();
+        });
+        if let Err(err) = spawned {
+            self.status = Some(format!("Could not run nmcli: {err}"));
+        }
+    }
+
+    /// The addresses in use, if `uuid` is the wired or Wi-Fi connection that is up.
+    fn in_use(&self, uuid: &str) -> Option<&Details> {
+        [self.details(false), self.details(true)].into_iter().flatten().find(|d| d.uuid == uuid)
+    }
+
+    fn set_property(&mut self, key: &'static str, on: bool) {
+        let uuid = self.profile_uuid.clone();
+        let value = if on { "yes" } else { "no" }.to_string();
+        self.run(move || Job::Saved(modify(&uuid, &[(key, value)], false)));
+    }
+
+    fn load_profile(&mut self) {
+        let uuid = self.profile_uuid.clone();
+        self.run(move || Job::Profile(load_profile(&uuid)));
+    }
+
+    fn finish(&mut self, job: Job) {
+        let failed = |what: &str, err: String| {
+            warn!(%err, "settings: nmcli failed");
+            Some(format!("Could not {what}: {err}"))
+        };
+        match job {
+            // A late answer for a connection that is no longer shown is dropped.
+            Job::Profile(Ok(p)) if p.uuid == self.profile_uuid => self.profile = Some(p),
+            Job::Profile(Ok(_)) => {}
+            Job::Profile(Err(err)) => self.status = failed("read the connection", err),
+            Job::Connections(Ok(out)) => self.connections = parse_connections(&out),
+            Job::Connections(Err(err)) => self.status = failed("list connections", err),
+            Job::Saved(res) => {
+                self.status = match res {
+                    Ok(()) => Some("Saved.".into()),
+                    Err(err) => failed("save", err),
+                };
+                self.load_profile();
+            }
+            Job::Deleted(Ok(_)) => {
+                if self.page == Page::Network {
+                    self.show_view(NetView::List);
+                }
+            }
+            Job::Deleted(Err(err)) => self.status = failed("forget", err),
+        }
+    }
+
+    fn list_connections(&mut self) {
+        self.run(|| Job::Connections(nmcli(&["--escape", "no", "-g", "UUID,TYPE,NAME", "connection", "show"])));
+    }
+
+    fn show_view(&mut self, view: NetView) {
+        self.select(None);
+        self.status = None;
+        match view {
+            NetView::List => self.list_connections(),
+            NetView::Ip => self.ip = self.profile.as_ref().map(IpForm::new).unwrap_or_default(),
+            _ => {}
+        }
+        self.view = view;
+
+        self.sync_discovery();
+    }
+
+    /// The saved connections, wired first, the ones in use on top. Nothing scrolls: as many as fit.
+    fn list_groups(&self) -> Vec<Group> {
+        let t = &self.theme.settings;
+        let fit = (((self.h - 2.0 * t.padding - 2.0 * (t.label_size * 2.0 + t.gap)) / (t.chip_height + t.chip_gap)).floor() as usize).saturating_sub(1).max(4);
+        let mut left = fit;
+        let mut groups = Vec::new();
+        for (label, wired) in [("Wired", true), ("Wi-Fi", false)] {
+            let mut saved: Vec<&Saved> = self.connections.iter().filter(|c| c.wired == wired).collect();
+            saved.sort_by_key(|c| (self.in_use(&c.uuid).is_none(), c.name.to_lowercase()));
+            let rows: Vec<Opt> = saved
+                .into_iter()
+                .take(left)
+                .map(|c| {
+                    let status = if self.in_use(&c.uuid).is_some() { "Connected" } else { "Saved" };
+                    let icon = if c.wired { "network-wired" } else { "network-wireless" };
+                    let look = Look::Row { icon: icon.into(), status: status.into() };
+                    Opt { label: c.name.clone(), act: Act::Net(NetAct::Properties(c.uuid.clone())), selected: false, look }
+                })
+                .collect();
+            left -= rows.len();
+            if !rows.is_empty() {
+                groups.push(Group { label: label.into(), opts: rows });
+            }
+        }
+        if groups.is_empty() {
+            groups.push(Group { label: "No saved connections".into(), opts: Vec::new() });
+        }
+        groups
+    }
+
+    /// The groups of the Network page's current view.
+    fn network_groups(&self) -> Vec<Group> {
+        let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
+        let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
+        let mut groups = Vec::new();
+        match self.view {
+            NetView::List => return self.list_groups(),
+            NetView::Connection => self.property_groups(&mut groups),
+            NetView::Ip => {
+                let method = |label: &str, manual: bool| opt(label, NetAct::IpMethod(manual), self.ip.manual == manual, Look::Text);
+                groups.push(group("IP assignment", vec![method("Automatic (DHCP)", false), method("Manual", true)]));
+                if self.ip.manual {
+                    let rows = IP_FIELDS.iter().enumerate().map(|(i, name)| opt(name, NetAct::IpField(i), self.ip.focus == i, Look::Input(self.ip.fields[i].clone()))).collect();
+                    groups.push(group("IPv4", rows));
+                }
+                groups.push(group("", vec![opt("Save", NetAct::IpSave, false, Look::Text)]));
+            }
+        }
+        groups
+    }
+
+    /// One connection's facts and settings, the same for wired and Wi-Fi.
+    fn property_groups(&self, groups: &mut Vec<Group>) {
+        let opt = |label: &str, act: NetAct, selected: bool| Opt { label: label.into(), act: Act::Net(act), selected, look: Look::Text };
+        let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
+        let on_off = |on: bool, act: fn(bool) -> NetAct| vec![opt("On", act(true), on), opt("Off", act(false), !on)];
+        let Some(p) = &self.profile else {
+            groups.push(group("Reading the connection…", Vec::new()));
+            return;
+        };
+        let wifi = self.wifi.as_ref().filter(|w| w.details.as_ref().is_some_and(|d| d.uuid == p.uuid));
+        groups.push(match (wifi.and_then(connection_info), self.in_use(&p.uuid)) {
+            (Some(info), _) => info,
+            (None, Some(d)) => info_group(&format!("Connected to {}", p.name), address_facts(d)),
+            (None, None) => group(&format!("{}: not connected", p.name), Vec::new()),
+        });
+        groups.push(group("Connect automatically", on_off(p.autoconnect, NetAct::AutoConnect)));
+        groups.push(group("Metered connection", on_off(p.metered, NetAct::Metered)));
+        groups.push(group("", vec![opt("IP settings", NetAct::View(NetView::Ip), false), opt("Forget", NetAct::Delete, false)]));
+    }
+
+    fn wifi_groups(&self, groups: &mut Vec<Group>) {
+        let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
+        let on_off = |on: bool, act: fn(bool) -> NetAct| vec![opt("On", act(true), on, Look::Text), opt("Off", act(false), !on, Look::Text)];
+        let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
+        match &self.wifi {
+            None => groups.push(group("Wi-Fi is not available", Vec::new())),
+            Some(w) => {
+                groups.push(group("Wi-Fi", on_off(w.enabled, NetAct::Wifi)));
+                // The expanded network comes first: the on-screen keyboard covers the bottom of the page.
+                if let Some(n) = self.selected_network() {
+                    let connecting = self.connecting(n);
+                    let connected = n.active && w.link == Link::Connected;
+                    let label = match self.joining(&n.ssid) {
+                        _ if connecting => format!("{}: connecting…", n.ssid),
+                        Some(JoinState::WrongPassword) => format!("{}: that didn't work. Check the password and try again.", n.ssid),
+                        Some(JoinState::Failed) => format!("{}: couldn't connect to this network.", n.ssid),
+                        _ if n.security == Security::Unsupported => format!("{}: not supported (WPA3, Enterprise or WEP)", n.ssid),
+                        _ => n.ssid.clone(),
+                    };
+                    let mut opts = Vec::new();
+                    if !connecting && n.security != Security::Unsupported {
+                        if needs_password(n) {
+                            let shown = "•".repeat(self.pw.chars().count());
+                            opts.push(opt(&shown, NetAct::Connect, false, Look::Field));
+                        }
+                        opts.push(if connected {
+                            opt("Disconnect", NetAct::Disconnect, false, Look::Text)
+                        } else {
+                            opt("Connect", NetAct::Connect, false, Look::Text)
+                        });
+                    }
+                    groups.push(group(&label, opts));
+                }
+                if w.enabled {
+                    // Nothing scrolls: as many networks as fit under the groups above.
+                    let t = &self.theme.settings;
+                    let row = t.chip_height + t.chip_gap;
+                    let above = if self.sel.is_some() { 5.0 } else { 3.0 };
+                    let fit = (((self.h - 2.0 * t.padding - above * row - 2.0 * t.gap) / row).floor() as usize).max(3);
+                    let rows: Vec<Opt> = w
+                        .networks
+                        .iter()
+                        .take(fit)
+                        .map(|n| {
+                            let status = if self.connecting(n) {
+                                "Connecting…"
+                            } else if n.active && w.link == Link::Connected {
+                                "Connected"
+                            } else {
+                                match n.security {
+                                    Security::Unsupported => "Not supported",
+                                    _ if n.saved => "Saved",
+                                    Security::Psk => "Secured",
+                                    Security::Open => "Open",
+                                }
+                            };
+                            let look = Look::Row { icon: signal_icon(n.strength).into(), status: status.into() };
+                            opt(&n.ssid, NetAct::Select(n.ssid.clone()), self.sel.as_ref() == Some(&n.ssid), look)
+                        })
+                        .collect();
+                    let label = if rows.is_empty() { "Looking for networks…" } else { "Networks" };
+                    groups.push(group(label, rows));
+                }
+            }
+        }
+    }
+
+    fn bluetooth_groups(&self, groups: &mut Vec<Group>) {
+        let opt = |label: &str, act: NetAct, selected: bool, look: Look| Opt { label: label.into(), act: Act::Net(act), selected, look };
+        let on_off = |on: bool, act: fn(bool) -> NetAct| vec![opt("On", act(true), on, Look::Text), opt("Off", act(false), !on, Look::Text)];
+        let group = |label: &str, opts: Vec<Opt>| Group { label: label.into(), opts };
+        match &self.bluetooth {
+            None => groups.push(group("Bluetooth is not available", Vec::new())),
+            Some(b) => {
+                groups.push(group("Bluetooth", on_off(b.powered, NetAct::Bluetooth)));
+                if b.powered {
+                    // First, so it is on screen whatever else is listed.
+                    let name = b.pairing.as_ref().and_then(|p| b.found.iter().chain(&b.devices).find(|d| &d.path == p)).map_or("the device", |d| d.name.as_str());
+                    let buttons = |yes: &str, no: &str| vec![opt(yes, NetAct::PinSubmit, false, Look::Text), opt(no, NetAct::PinCancel, false, Look::Text)];
+                    match &b.request {
+                        Some(BtRequest::Confirm(number)) => groups.push(group(&format!("Does {name} show {number}?"), buttons("Yes", "No"))),
+                        Some(request) => {
+                            let label = if *request == BtRequest::Pin { format!("Enter the PIN for {name} (often 0000 or 1234)") } else { format!("Enter the number {name} shows") };
+                            groups.push(group(&label, vec![opt("PIN", NetAct::PinField, true, Look::Input(self.pin.clone()))]));
+                            groups.push(group("", buttons("Pair", "Cancel")));
+                        }
+                        None => {}
+                    }
+                    let rows: Vec<Opt> = b
+                        .devices
+                        .iter()
+                        .map(|d| {
+                            let status = if b.failed.as_ref() == Some(&d.path) {
+                                "Failed"
+                            } else if d.connected {
+                                "Connected"
+                            } else {
+                                "Paired"
+                            };
+                            let icon = if d.icon.is_empty() { "network-bluetooth".to_string() } else { d.icon.clone() };
+                            opt(&d.name, NetAct::Device(d.path.clone(), !d.connected), false, Look::Row { icon, status: status.into() })
+                        })
+                        .collect();
+                    let label = if rows.is_empty() { "No paired devices" } else { "Paired devices (tap to connect or disconnect)" };
+                    groups.push(group(label, rows));
+                    if let Some(code) = &b.code {
+                        groups.push(group(&format!("Type {code} on the device, then press Enter"), Vec::new()));
+                    }
+                    // Nothing scrolls: a handful of the devices in range.
+                    let found: Vec<Opt> = b
+                        .found
+                        .iter()
+                        .take(6)
+                        .map(|d| {
+                            let status = if b.pairing.as_ref() == Some(&d.path) {
+                                "Pairing…"
+                            } else if b.failed.as_ref() == Some(&d.path) {
+                                "Failed"
+                            } else {
+                                "Tap to pair"
+                            };
+                            let icon = if d.icon.is_empty() { "network-bluetooth".to_string() } else { d.icon.clone() };
+                            opt(&d.name, NetAct::Pair(d.path.clone()), false, Look::Row { icon, status: status.into() })
+                        })
+                        .collect();
+                    let label = if found.is_empty() { "Searching for devices…" } else { "Other devices" };
+                    groups.push(group(label, found));
+                }
+            }
+        }
+    }
+
     fn show_page(&mut self, page: Page) {
+        if page != self.page {
+            self.select(None);
+            self.view = NetView::default();
+        }
         self.page = page;
+        self.sync_discovery();
+        if matches!(page, Page::Network | Page::Wifi | Page::Bluetooth) {
+            self.read_services();
+        }
+        match page {
+            Page::Wifi => self.send(Command::WifiScan),
+            Page::Network if self.view == NetView::List => self.list_connections(),
+            _ => {}
+        }
         if page == Page::Apps && !self.scanning {
             self.scan_apps();
         }
@@ -366,6 +1080,8 @@ impl Settings {
             vec![text_opt("On", cfg(vec![edit::edit(key, Val::Bool(true))]), on), text_opt("Off", cfg(vec![edit::edit(key, Val::Bool(false))]), !on)]
         };
         match self.page {
+            // Built by `network_groups`, `wifi_groups` and `bluetooth_groups`.
+            Page::Network | Page::Wifi | Page::Bluetooth => Vec::new(),
             Page::Personalize => {
                 // Every theme found (built-in + theme files); one made for another layout switches the style
                 // too, which takes effect at the next sign-in (Scenes are chosen at start).
@@ -494,7 +1210,20 @@ impl Settings {
     /// Rebuild the whole tree (pages are small: a rebuild is cheaper than tracking changes).
     fn build(&mut self) {
         self.dirty = false;
-        self.groups = self.page_groups();
+        self.groups = match self.page {
+            Page::Network => self.network_groups(),
+            Page::Wifi => {
+                let mut groups = Vec::new();
+                self.wifi_groups(&mut groups);
+                groups
+            }
+            Page::Bluetooth => {
+                let mut groups = Vec::new();
+                self.bluetooth_groups(&mut groups);
+                groups
+            }
+            _ => self.page_groups(),
+        };
         let theme = &self.theme;
         let t = &theme.settings;
         let mut tree = Tree::new(Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).paint(Paint::Rect { color: t.fill.premultiplied(), radius: 0.0 }).hit());
@@ -534,7 +1263,7 @@ impl Settings {
         // Page.
         let content_w = (self.w - t.nav_width - 2.0 * t.padding).max(100.0);
         let content = tree.add(row, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).layout(Layout::Column { gap: t.gap }).padding(t.padding).clip());
-        tree.add(content, Node::new().paint(text(self.page.title(), t.heading_size, t.heading_weight, t.text.premultiplied())));
+        tree.add(content, Node::new().paint(text(self.heading(), t.heading_size, t.heading_weight, t.text.premultiplied())));
         let selected = or_accent(&t.chip_selected, theme);
         // The accent of the configured theme without the user's override ("theme default" swatch), read once.
         let has_default_swatch = self.groups.iter().any(|g| g.opts.iter().any(|o| o.look == Look::Swatch(None)));
@@ -549,6 +1278,7 @@ impl Settings {
                 Look::Text => t.chip_min_width,
                 Look::Swatch(_) => t.swatch + 2.0 * t.ring,
                 Look::Thumb(_) => t.thumb as f32 + 2.0 * t.ring,
+                Look::Row { .. } | Look::Field | Look::Input(_) | Look::Info(_) => content_w,
             };
             let columns = (((content_w + t.chip_gap) / (cell + t.chip_gap)).floor() as usize).max(1);
             let grid = tree.add(col, Node::new().size(Size::Fill(1.0), Size::Fit).layout(Layout::Grid { columns, gap: t.chip_gap }));
@@ -561,6 +1291,52 @@ impl Settings {
                             Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).paint(Paint::Rect { color: fill, radius: t.chip_radius }).clip().hit(),
                         );
                         tree.add(n, Node::new().align(Align::Center, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, fg)));
+                        n
+                    }
+                    Look::Row { icon, status } => {
+                        let (fill, fg) = if o.selected { (selected, t.chip_selected_text.premultiplied()) } else { (t.chip_fill.premultiplied(), t.chip_text.premultiplied()) };
+                        let n = tree.add(
+                            grid,
+                            Node::new()
+                                .size(Size::Fill(1.0), Size::Fixed(t.chip_height))
+                                .layout(Layout::Row { gap: t.label_gap })
+                                .padding(t.label_gap)
+                                .paint(Paint::Rect { color: fill, radius: t.chip_radius })
+                                .clip()
+                                .hit(),
+                        );
+                        let side = t.chip_height - 2.0 * t.label_gap;
+                        let ic = tree.add(n, Node::new().size(Size::Fixed(side), Size::Fill(1.0)));
+                        tree.add(ic, Node::new().align(Align::Center, Align::Center).paint(Paint::Icon { name: icon.clone(), size: side as u32 }));
+                        let name = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)).clip());
+                        tree.add(name, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, fg)));
+                        let end = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width), Size::Fill(1.0)));
+                        tree.add(end, Node::new().align(Align::End, Align::Center).paint(text(status, t.label_size, theme.font.weight_body, fg)));
+                        n
+                    }
+                    Look::Input(value) => {
+                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).layout(Layout::Row { gap: t.label_gap }).hit());
+                        let key = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width * 1.6), Size::Fill(1.0)));
+                        tree.add(key, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
+                        let example = match o.act {
+                            Act::Net(NetAct::IpField(i)) => IP_EXAMPLES[i],
+                            _ => "",
+                        };
+                        text_box(&mut tree, n, theme, value, example, o.selected);
+                        n
+                    }
+                    Look::Info(value) => {
+                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.label_size * 1.5)).layout(Layout::Row { gap: t.label_gap }).clip());
+                        let key = tree.add(n, Node::new().size(Size::Fixed(t.chip_min_width), Size::Fill(1.0)));
+                        tree.add(key, Node::new().align(Align::Start, Align::Center).paint(text(&o.label, t.label_size, theme.font.weight_body, t.text_dim.premultiplied())));
+                        let val = tree.add(n, Node::new().size(Size::Fill(1.0), Size::Fill(1.0)));
+                        tree.add(val, Node::new().align(Align::Start, Align::Center).paint(text(value, t.label_size, theme.font.weight_body, t.text.premultiplied())));
+                        n
+                    }
+                    Look::Field => {
+                        let n = tree.add(grid, Node::new().size(Size::Fill(1.0), Size::Fixed(t.chip_height)).hit());
+                        // The only box on the page: typing always goes here.
+                        text_box(&mut tree, n, theme, &o.label, "Type the password here", true);
                         n
                     }
                     Look::Swatch(c) => {
@@ -602,7 +1378,10 @@ impl Settings {
                         n
                     }
                 };
-                hits.push((node, Hit::Opt(gi, oi)));
+                // The password box only shows the typing: Connect (or Return) sends it.
+                if !matches!(o.look, Look::Field | Look::Info(_)) {
+                    hits.push((node, Hit::Opt(gi, oi)));
+                }
             }
         }
         if self.page == Page::About {
@@ -625,16 +1404,37 @@ impl Settings {
         self.hits.iter().find(|(id, _)| *id == n).map(|(_, h)| *h)
     }
 
+    fn heading(&self) -> &'static str {
+        match self.page {
+            Page::Network => self.view.title(),
+            page => page.title(),
+        }
+    }
+
+    /// The back arrow: out of a connection's view first, then out of Settings.
+    fn back(&mut self) {
+        if self.page == Page::Network && self.view != NetView::List {
+            self.show_view(if self.view == NetView::Ip { NetView::Connection } else { NetView::List });
+            self.dirty = true;
+        } else {
+            self.set_open(false);
+        }
+    }
+
     fn activate(&mut self, hit: Hit) {
         match hit {
-            Hit::Back => self.set_open(false),
+            Hit::Back => self.back(),
             Hit::Nav(page) => {
                 self.status = None;
+                self.view = NetView::default();
+                self.select(None);
                 self.show_page(page);
             }
             Hit::Opt(gi, oi) => {
                 let Some(opt) = self.groups.get(gi).and_then(|g| g.opts.get(oi)).cloned() else { return };
-                if opt.selected {
+                // Tapping the expanded network closes it; other selected choices do nothing.
+                // (The IP form's chips and lines are choices too: repeating one changes nothing.)
+                if opt.selected && !matches!(opt.act, Act::Net(NetAct::Select(_))) {
                     return;
                 }
                 self.choose(opt);
@@ -645,6 +1445,7 @@ impl Settings {
 
     fn choose(&mut self, opt: Opt) {
         match opt.act {
+            Act::Net(act) => self.net_act(act),
             Act::Config(edits) => {
                 let Some(path) = self.config_path.clone().or_else(crate::config::default_path) else {
                     self.status = Some("No config folder (HOME is not set).".into());
@@ -705,6 +1506,37 @@ impl Settings {
 }
 
 const RESTART_CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Lines of facts as a group; empty ones are left out.
+fn info_group(label: &str, facts: Vec<(&str, String)>) -> Group {
+    let opts = facts
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        // `act` is never used: these lines are not hit targets.
+        .map(|(k, v)| Opt { label: k.into(), act: Act::Net(NetAct::Disconnect), selected: false, look: Look::Info(v) })
+        .collect();
+    Group { label: label.into(), opts }
+}
+
+/// What NetworkManager reports about a connection's addresses.
+fn address_facts(d: &Details) -> Vec<(&'static str, String)> {
+    let speed = if d.mbit > 0 { format!("{} Mbit/s", d.mbit) } else { String::new() };
+    vec![("Link speed", speed), ("IP address", d.address.clone()), ("Gateway", d.gateway.clone()), ("DNS", d.dns.join(", ")), ("MAC address", d.mac.clone())]
+}
+
+/// The Wi-Fi connection in use: name, signal, security and addresses.
+fn connection_info(w: &Wifi) -> Option<Group> {
+    let d = w.details.as_ref()?;
+    let name = w.ssid.clone()?;
+    let security = w.networks.iter().find(|n| n.active).map(|n| match n.security {
+        Security::Open => "Open",
+        Security::Psk => "WPA/WPA2 personal",
+        Security::Unsupported => "Other",
+    });
+    let mut facts = vec![("Signal", format!("{} %", w.strength)), ("Security", security.unwrap_or_default().to_string())];
+    facts.extend(address_facts(d));
+    Some(info_group(&format!("Connected to {name}"), facts))
+}
 
 /// Running under `rtshell-session` (which restarts rtshell): it exports RTSHELL_SUPERVISED; older copies of
 /// the script do not, so the parent's name counts too.
@@ -834,8 +1666,69 @@ impl Scene for Settings {
         if !self.open {
             return false;
         }
+        if self.text_field() && self.page == Page::Network {
+            let field = &mut self.ip.fields[self.ip.focus];
+            let used = match key.sym {
+                k::KEY_BackSpace => {
+                    field.pop();
+                    true
+                }
+                k::KEY_Tab | k::KEY_Return | k::KEY_KP_Enter => {
+                    self.ip.focus = (self.ip.focus + 1) % IP_FIELDS.len();
+                    true
+                }
+                _ => match key.text.as_deref().filter(|t| !key.ctrl && !key.alt && t.chars().all(|c| c.is_ascii_digit() || "./, ".contains(c))) {
+                    Some(t) if field.len() < 63 => {
+                        field.push_str(t);
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            if used {
+                self.dirty = true;
+                return true;
+            }
+        }
+        if self.text_field() && self.page == Page::Bluetooth {
+            // A PIN is up to 16 characters; a passkey is a number of up to 6 digits.
+            let passkey = self.pairing_request() == Some(&BtRequest::Passkey);
+            let max = if passkey { 6 } else { 16 };
+            let used = match key.sym {
+                k::KEY_BackSpace => {
+                    self.pin.pop();
+                    true
+                }
+                k::KEY_Return | k::KEY_KP_Enter => {
+                    self.answer_pairing(true);
+                    true
+                }
+                _ => match key.text.as_deref().filter(|t| !key.ctrl && !key.alt && t.chars().all(|c| c.is_ascii_digit() || (!passkey && c.is_ascii_alphanumeric()))) {
+                    Some(t) if self.pin.len() < max => {
+                        self.pin.push_str(t);
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            if used {
+                self.dirty = true;
+                return true;
+            }
+        }
+        if self.text_field() && self.page == Page::Wifi {
+            if matches!(key.sym, k::KEY_Return | k::KEY_KP_Enter) {
+                self.connect();
+                self.dirty = true;
+                return true;
+            }
+            if edit_password(&mut self.pw, key) {
+                self.dirty = true;
+                return true;
+            }
+        }
         match key.sym {
-            k::KEY_Escape => self.set_open(false),
+            k::KEY_Escape => self.back(),
             k::KEY_Up | k::KEY_Down => {
                 let i = PAGES.iter().position(|p| *p == self.page).unwrap_or(0);
                 let j = if key.sym == k::KEY_Up { i.saturating_sub(1) } else { (i + 1).min(PAGES.len() - 1) };
@@ -847,6 +1740,22 @@ impl Scene for Settings {
     }
 
     fn poll(&mut self) -> bool {
+        if self.open && matches!(self.page, Page::Network | Page::Wifi | Page::Bluetooth) && self.services.as_ref().is_some_and(|s| s.generation() != self.generation) {
+            let before = (self.wifi.clone(), self.ethernet.clone(), self.bluetooth.clone());
+            self.read_services();
+            if before != (self.wifi.clone(), self.ethernet.clone(), self.bluetooth.clone()) {
+                self.dirty = true;
+                return true;
+            }
+        }
+        let done = std::mem::take(&mut *self.jobs.lock().unwrap());
+        if !done.is_empty() {
+            for job in done {
+                self.finish(job);
+            }
+            self.dirty = true;
+            return self.open;
+        }
         if self.scanning && self.apps.lock().unwrap().is_some() {
             self.scanning = false;
             if self.page == Page::Apps {
@@ -890,5 +1799,143 @@ mod tests {
         assert_eq!(dim_for(0.0), 0.0);
         assert_eq!(dim_for(60.0), 40.0);
         assert_eq!(dim_for(300.0), 270.0);
+    }
+
+    fn network_page(networks: Vec<Network>) -> Settings {
+        let (ping, _source) = smithay::reexports::calloop::ping::make_ping().unwrap();
+        let mut s = Settings::new(&Theme::load("dark"), Some("/nonexistent/config.toml".into()), ping);
+        s.page = Page::Wifi;
+        s.open = true;
+        s.wifi = Some(Wifi { enabled: true, hw_enabled: true, networks, ..Wifi::default() });
+        s
+    }
+
+    fn typed(c: &str) -> KeyEvent {
+        KeyEvent { sym: 0, text: Some(c.into()), ctrl: false, alt: false }
+    }
+
+    #[test]
+    fn connections_open_properties_and_back_returns() {
+        let mut s = network_page(Vec::new());
+        s.page = Page::Network;
+        s.connections = parse_connections("a:802-11-wireless:Home\nb:802-3-ethernet:Wired: dock\nc:loopback:lo\n");
+        s.build();
+        let rows: Vec<_> = s.groups.iter().map(|g| (g.label.as_str(), g.opts[0].label.as_str())).collect();
+        assert_eq!(rows, [("Wired", "Wired: dock"), ("Wi-Fi", "Home")]);
+        s.activate(Hit::Opt(1, 0));
+        assert_eq!((s.view, s.profile_uuid.as_str(), s.heading()), (NetView::Connection, "a", "Properties"));
+        s.activate(Hit::Back);
+        assert!(s.view == NetView::List && s.open);
+        s.activate(Hit::Back);
+        assert!(!s.open);
+    }
+
+    #[test]
+    fn bluetooth_view_lists_found_devices_to_pair() {
+        let mut s = network_page(Vec::new());
+        s.page = Page::Bluetooth;
+        let mouse = crate::services::BtDevice { path: "/dev/mouse".into(), name: "Mouse".into(), ..Default::default() };
+        s.bluetooth = Some(Bluetooth { powered: true, found: vec![mouse], code: Some("012345".into()), ..Bluetooth::default() });
+        s.sync_discovery();
+        assert!(s.discovering);
+        s.build();
+        let groups = &s.groups;
+        assert!(groups.iter().any(|g| g.label.contains("012345")));
+        let found = groups.iter().find(|g| g.label == "Other devices").unwrap();
+        assert_eq!(found.opts[0].act, Act::Net(NetAct::Pair("/dev/mouse".into())));
+        s.set_open(false);
+        assert!(!s.discovering);
+    }
+
+    #[test]
+    fn bluetooth_pin_can_be_typed() {
+        let mut s = network_page(Vec::new());
+        s.page = Page::Bluetooth;
+        s.bluetooth = Some(Bluetooth { powered: true, request: Some(BtRequest::Pin), ..Bluetooth::default() });
+        assert!(s.text_field());
+        for c in ["0", "0", "0", "0"] {
+            assert!(s.key(&typed(c)));
+        }
+        assert_eq!(s.pin, "0000");
+        s.dirty = false;
+        s.build();
+        let acts: Vec<&Act> = s.groups.iter().flat_map(|g| &g.opts).map(|o| &o.act).collect();
+        assert!(acts.contains(&&Act::Net(NetAct::PinSubmit)) && acts.contains(&&Act::Net(NetAct::PinCancel)));
+    }
+
+    #[test]
+    fn ip_form_checks_what_is_typed() {
+        let mut form = IpForm { manual: true, fields: ["10.0.0.5/24".into(), "10.0.0.1".into(), "10.0.0.1, 1.1.1.1".into()], ..IpForm::default() };
+        assert_eq!(form.properties().unwrap()[3], ("ipv4.dns", "10.0.0.1,1.1.1.1".to_string()));
+        for bad in ["10.0.0.5", "10.0.0.5/33", "10.0.0/24"] {
+            form.fields[0] = bad.into();
+            assert!(form.properties().is_err(), "{bad}");
+        }
+        form.manual = false;
+        assert_eq!(form.properties().unwrap()[0], ("ipv4.method", "auto".to_string()));
+    }
+
+    #[test]
+    fn profile_and_wired_list_from_nmcli() {
+        let p = Profile::parse("u1", "Home\nyes\nunknown\nmanual\n10.0.0.5/24, 10.0.0.6/24\n10.0.0.1\n1.1.1.1\n");
+        assert_eq!((p.name.as_str(), p.autoconnect, p.metered, p.manual), ("Home", true, false, true));
+        assert_eq!((p.address.as_str(), p.gateway.as_str(), p.dns.as_str()), ("10.0.0.5/24", "10.0.0.1", "1.1.1.1"));
+        assert_eq!(parse_connections("a:bridge:br0\n"), []);
+    }
+
+    #[test]
+    fn typing_reaches_the_ip_field() {
+        let mut s = network_page(Vec::new());
+        s.page = Page::Network;
+        s.profile = Some(Profile { uuid: "a".into(), manual: false, address: "10.0.0.5/24".into(), ..Profile::default() });
+        s.show_view(NetView::Ip);
+        s.build();
+        s.activate(Hit::Opt(0, 1));
+        s.build();
+        assert!(s.ip.manual && s.text_field(), "manual not chosen");
+        assert!(s.key(&typed("7")));
+        s.update(Duration::ZERO, 0.1);
+        let shown: Vec<_> = s.groups.iter().flat_map(|g| &g.opts).filter_map(|o| match &o.look { Look::Input(v) => Some(v.clone()), _ => None }).collect();
+        assert_eq!(shown[0], "10.0.0.5/247");
+    }
+
+    #[test]
+    fn connection_info_lists_what_is_known() {
+        let w = Wifi {
+            ssid: Some("home".into()),
+            strength: 70,
+            details: Some(crate::services::Details { address: "10.0.0.2/24".into(), dns: vec!["10.0.0.1".into(), "1.1.1.1".into()], ..Default::default() }),
+            ..Wifi::default()
+        };
+        let g = connection_info(&w).unwrap();
+        assert_eq!(g.label, "Connected to home");
+        let facts: Vec<_> = g.opts.iter().map(|o| (o.label.as_str(), o.look.clone())).collect();
+        let info = |v: &str| Look::Info(v.into());
+        assert_eq!(facts, [("Signal", info("70 %")), ("IP address", info("10.0.0.2/24")), ("DNS", info("10.0.0.1, 1.1.1.1"))]);
+        assert!(connection_info(&Wifi::default()).is_none());
+    }
+
+    #[test]
+    fn password_box_only_for_new_secured_networks() {
+        let net = |ssid: &str, security, saved| Network { ssid: ssid.into(), security, saved, ..Network::default() };
+        let mut s = network_page(vec![net("new", Security::Psk, false), net("old", Security::Psk, true), net("cafe", Security::Open, false)]);
+        for (ssid, wants) in [("new", true), ("old", false), ("cafe", false)] {
+            s.select(Some(ssid.into()));
+            assert_eq!(s.text_field(), wants, "{ssid}");
+        }
+    }
+
+    #[test]
+    fn typed_password_shows_as_bullets_and_is_wiped() {
+        let mut s = network_page(vec![Network { ssid: "new".into(), security: Security::Psk, ..Network::default() }]);
+        s.select(Some("new".into()));
+        for c in ["s", "3", "c"] {
+            assert!(s.key(&typed(c)));
+        }
+        let mut groups = Vec::new();
+        s.wifi_groups(&mut groups);
+        assert!(groups.iter().flat_map(|g| &g.opts).any(|o| o.look == Look::Field && o.label == "•••"));
+        s.set_open(false);
+        assert!(s.pw.is_empty() && s.sel.is_none());
     }
 }

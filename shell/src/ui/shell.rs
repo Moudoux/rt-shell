@@ -217,6 +217,8 @@ enum OskTarget {
     Lock,
     /// The Control Center's text field (Wi-Fi password).
     Panel,
+    /// The Settings app's Wi-Fi password box.
+    Settings,
     /// Home's text field (All apps search, group names).
     Home,
     /// The focused app (`Request::OskKey`).
@@ -400,6 +402,9 @@ impl<S: Scene> ShellUi<S> {
     }
 
     pub fn with_services(mut self, services: Services) -> Self {
+        if let Some(l) = self.settings.as_mut() {
+            l.s.set_services(services.clone());
+        }
         self.services = Some(services);
         self
     }
@@ -552,6 +557,9 @@ impl<S: Scene> ShellUi<S> {
         if self.panel.as_ref().is_some_and(|p| p.cc.takes_input() && p.cc.text_field()) {
             return Some((OskTarget::Panel, TextPurpose::Password));
         }
+        if self.settings.as_ref().is_some_and(|l| l.s.text_field()) {
+            return Some((OskTarget::Settings, TextPurpose::Password));
+        }
         if self.scene.visible() && self.scene.text_field() {
             return Some((OskTarget::Home, TextPurpose::Text));
         }
@@ -633,6 +641,12 @@ impl<S: Scene> ShellUi<S> {
                     if let Some(p) = self.panel.as_mut() {
                         p.cc.key(&key);
                         p.animating = true;
+                    }
+                }
+                Some(OskTarget::Settings) => {
+                    if let Some(l) = self.settings.as_mut() {
+                        l.s.key(&key);
+                        l.animating = true;
                     }
                 }
                 Some(OskTarget::Home) => {
@@ -1268,6 +1282,12 @@ impl<S: Scene> Overlay for ShellUi<S> {
     fn take_requests(&mut self) -> Vec<Request> {
         self.sync_osk();
         let mut r = self.scene.take_requests();
+        // The app list's Settings entry opens the sheet here instead of starting a program.
+        let before = r.len();
+        r.retain(|req| !matches!(req, Request::Launch { cmd, .. } if cmd.as_slice() == [crate::apps::desktop::SETTINGS_EXEC]));
+        if r.len() != before {
+            self.open_settings_sheet(true);
+        }
         if let Some(p) = self.panel.as_mut() {
             r.extend(p.cc.take_requests());
         }
