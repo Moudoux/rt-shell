@@ -27,10 +27,13 @@
 # device-specific: dumped from YOUR Surface by boot-apx.sh bct; never share it
 /build/fusee/surface-rt.bct
 # test binaries (built on the device or in the KDE image)
+/build/gltest/batchtest
+/build/gltest/dmabuftest
 /build/gltest/fbotest
 /build/gltest/fillbench
 /build/gltest/gltest
 /build/gltest/shadercheck
+/build/gltest/stenciltest
 /build/perf/wcbench
 /build/perf/qmlprof/traces/
 *.log

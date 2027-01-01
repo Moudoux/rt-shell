@@ -129,7 +129,7 @@ it, and the default is `alarm@surface-rt`.
 ## 7. mesa-grate (PC)
 
 ```sh
-build/mesa/build.sh        # ~15 min -> build/mesa/pkg/mesa-grate-26.2.3-34-armv7h.pkg.tar.xz
+build/mesa/build.sh        # ~15 min -> build/mesa/pkg/mesa-grate-26.2.3-35-armv7h.pkg.tar.xz
 mkdir -p build/repo/surface && ln -f build/mesa/pkg/mesa-grate-*.pkg.tar.* build/repo/surface/   # step 8 links against it
 ```
 

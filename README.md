@@ -149,7 +149,8 @@ This builds directly on the work of others:
 
 - [Smithay](https://github.com/Smithay/smithay), the Wayland compositor library rtshell is built on
 - [ThatzOkay/surface-rt-patches](https://github.com/ThatzOkay/surface-rt-patches): Surface RT kernel patches
-  (audio, cover, Wi-Fi, Bluetooth, HDMI), the Mesa grate series 0001-0019 and the Bluetooth firmware extractor
+  (audio, cover, Wi-Fi, Bluetooth, HDMI), the Mesa grate series 0001-0019 and the Bluetooth firmware extractor;
+  ThatzOkay also worked out how the GPU does stencil and derivatives, which our Mesa patch follows
 - [libre-tegra](https://codeberg.org/libre-tegra) kernel and Mesa (grate driver), and the
   [grate-driver](https://github.com/grate-driver) project before it
 - [Open Surface RT](https://github.com/Open-Surface-RT): fusee-tools, fusee-launcher, the wiki and the

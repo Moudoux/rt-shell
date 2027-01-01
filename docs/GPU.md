@@ -15,7 +15,7 @@ None of this can be fixed in software.
 | Layer | What |
 |---|---|
 | Kernel | libre-tegra 7.0.1 grate DRM driver (classic Tegra DRM ioctls), plus our 0030 (atomic completed-jobs accounting), 0032 (GPU reset path: fence refcount fix, 1 s job timeout) and 0036 (8 bits per colour to the panel) |
-| Mesa | libre-tegra `grate-26.2.3` Gallium driver + ThatzOkay's series 0001-0019 + `build/mesa/grate-26.2.3-34.patch` (ours), packaged as `mesa-grate` (grate + softpipe/llvmpipe fallback, EGL/GBM/GLES1/2, GLX via libglvnd) |
+| Mesa | libre-tegra `grate-26.2.3` Gallium driver + ThatzOkay's series 0001-0019 + `build/mesa/grate-26.2.3-35.patch` (ours), packaged as `mesa-grate` (grate + softpipe/llvmpipe fallback, EGL/GBM/GLES1/2, GLX via libglvnd) |
 | rtshell | Smithay + `build/shell/smithay-surface-rt.patch`, own GLES 2.0 render kit (`shell/src/render/`) |
 | KWin (optional) | 6.8.2 + `build/kde/fixups/kwin-surface-rt-gles2.patch` |
 | Qt Quick | stock Qt 6; `QSG_DISTANCEFIELD_ANTIALIASING=gray` (system-wide, from surface-rt-tools) |
@@ -31,6 +31,13 @@ Chromium and rtshell on the device.
   - a scheduler (`fp/sched.c`) and a preamble pass (`fp/preamble.c`);
   - denser programs: more pixels per pass, fewer EXEC slots;
   - folding the "Modulate" blend into the fragment stage.
+- **Stencil:** 8 bits in a surface of their own next to the 16-bit depth, as the Windows driver lays it out. All
+  operations, masks and two-sided stencil work, on FBOs and on window surfaces.
+- **Derivatives:** `dFdx`, `dFdy` and `fwidth` are computed from the 2x2 pixel quad. They are expensive: an
+  antialiased circle with one `fwidth` takes 30 of the 63 EXEC slots, `fwidth` of two `vec2` values 45. A shader that
+  doesn't fit with them is compiled with derivatives of 0, as before. `GRATE_FP_DERIVATIVES=0` turns them off.
+- **Blending:** RGB `SRC_ALPHA_SATURATE`.
+- **Face orientation:** culling had front and back swapped when drawing to an FBO. Window surfaces were right.
 - **Synchronisation:** draws drain at synchronisation boundaries. A drain that hits another client holding
   the GPU for more than 1 s is retried, instead of failing with "context drain failed: -110".
 - **Performance counters** (`grate_perf.c`, off by default):
@@ -74,10 +81,9 @@ For a software comparison, run with `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe/softpipe
 
 ## Known gaps
 
-- **Not visible in everyday use:**
-  - stencil (rotated clips);
-  - RGB `SRC_ALPHA_SATURATE`;
-  - a real `fwidth` (returns 0, so SDF edges are hard).
+- Depth has 16 bits, also when an app asks for 24.
+- Logic ops are ignored.
+- A long shader can still lose its derivatives (see above); the driver says so on stderr.
 - **Won't fix:**
   - the glamor gradient shader (needs ~70 constants, the bank has 32, so it falls back to software);
   - KWin's full colour-management shader (far over the limits).
@@ -86,7 +92,8 @@ For a software comparison, run with `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe/softpipe
 ## Tools
 
 - `build/gltest/`: fragment-shader conformance tests. Each test runs on grate and on Mesa's software renderer
-  on the tablet, and the pixels are compared (`run.sh`). The directory also has fill-rate and FBO
+  on the tablet, and the pixels are compared (`run.sh`). `blend.sh` does the same for blend modes, and `stenciltest`
+  checks stencil, depth and face culling. The directory also has fill-rate and FBO
   benchmarks, and shader corpora captured from KWin and Qt Quick (`captured/`, `kwin/`).
 - `build/perf/`: window-move FPS scenarios, nested KWin runs, CPU-frequency tuning, and launcher
   (Kickoff) CPU profiling (`qmlprof/`).

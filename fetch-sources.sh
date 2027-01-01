@@ -79,7 +79,7 @@ fi
 if fetch libre-tegra_mesa https://github.com/external-mirrors/libre-tegra-mesa grate-26.2.3 \
      2a7bf9cc5eb1b9ab07373c1814cd1320073af450 https://github.com/ThatzOkay/libre-tegra-mesa; then
   series libre-tegra_mesa "$P"/mesa/00*.patch
-  ours libre-tegra_mesa "$top"/build/mesa/grate-26.2.3-34.patch
+  ours libre-tegra_mesa "$top"/build/mesa/grate-26.2.3-35.patch
 fi
 
 # U-Boot: mainline, unmodified (surface-rt_defconfig)

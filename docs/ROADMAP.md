@@ -28,7 +28,7 @@ jailbreak, Windows Boot Manager, then GRUB or the EFI stub).
 
 ## 3. GPU
 
-- Stencil (rotated clips), RGB `SRC_ALPHA_SATURATE`, real `fwidth`.
+- Cheaper `fwidth`: one `fwidth` in a small shader takes about half of the 63 EXEC slots (`docs/GPU.md`).
 
 ## 4. rtshell
 
