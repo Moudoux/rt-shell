@@ -18,19 +18,30 @@ kde=0 dev=0
 for a in "$@"; do case $a in --kde) kde=1 ;; --kde-dev) dev=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
 GIT_ID=(-c user.name="fetch-sources" -c user.email="fetch-sources@localhost")
 
-# fetch <dir> <url> <ref> <sha>: shallow checkout of <sha> (tag or branch <ref> as fallback), verified
+# fetch_from <dir> <url> <ref> <sha>: get <sha> from one server (tag or branch <ref> as fallback)
+fetch_from() {
+  local dir=$1 url=$2 ref=$3 sha=$4
+  git -C "$dir" remote set-url origin "$url"
+  git -C "$dir" fetch -q --depth 1 origin "$sha" 2>/dev/null && return
+  git -C "$dir" fetch -q --depth 1 origin "$ref" 2>/dev/null || git -C "$dir" fetch -q --filter=blob:none origin "$ref" || return
+  git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$dir" fetch -q --filter=blob:none --unshallow origin "$ref"
+}
+# fetch <dir> <url> <ref> <sha> [mirror-url]...: shallow checkout of <sha> from the first server that has it, verified
 fetch() {
-  local dir=$S/$1 url=$2 ref=$3 sha=$4
-  if [ -d "$dir/.git" ]; then echo "== $1: exists, skipped"; return 1; fi
-  echo "== $1 ($ref, ${sha:0:12})"
+  local dir=$S/$1 url=$2 ref=$3 sha=$4 name=$1 u
+  shift 4
+  if [ -d "$dir/.git" ]; then echo "== $name: exists, skipped"; return 1; fi
+  echo "== $name ($ref, ${sha:0:12})"
   git init -q "$dir"
   git -C "$dir" remote add origin "$url"
-  if ! git -C "$dir" fetch -q --depth 1 origin "$sha" 2>/dev/null; then
-    git -C "$dir" fetch -q --depth 1 origin "$ref" 2>/dev/null || git -C "$dir" fetch -q --filter=blob:none origin "$ref"
-    git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$dir" fetch -q --filter=blob:none --unshallow origin "$ref"
-  fi
+  for u in "$url" "$@"; do
+    if fetch_from "$dir" "$u" "$ref" "$sha" && git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null; then break; fi
+    echo "   $u: could not get ${sha:0:12}"
+  done
+  # Nothing fetched: remove the empty repository, or the next run would skip it as "exists".
+  git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null || { rm -rf "$dir"; echo "$name: no server has $sha"; exit 1; }
   git -C "$dir" -c advice.detachedHead=false checkout -q "$sha"
-  [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || { echo "$1: HEAD is not $sha"; exit 1; }
+  [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ] || { echo "$name: HEAD is not $sha"; exit 1; }
 }
 # series <dir> <patch>...: apply third-party patches as one commit each on branch surface-rt
 series() {
@@ -59,14 +70,14 @@ P=$S/surface-rt-patches/patches
 
 # Kernel: libre-tegra v7.0.1-stable + surface-rt-patches 0001, 0002, 0023-0029 + ours 0030-0042
 if fetch libre-tegra_linux https://codeberg.org/libre-tegra/linux refs/tags/v7.0.1-stable \
-     bfffc6d6656e87f3de3aa4c09d852849081ef088; then
+     bfffc6d6656e87f3de3aa4c09d852849081ef088 https://github.com/external-mirrors/libre-tegra-linux; then
   series libre-tegra_linux "$P"/0001-*.patch "$P"/0002-*.patch "$P"/002[3-9]-*.patch
   ours libre-tegra_linux "$top"/build/kernel/00[3-9][0-9]-*.patch
 fi
 
 # Mesa: libre-tegra grate-26.2.3 + surface-rt-patches mesa/0001-0019 + ours (build/mesa/grate-*.patch)
 if fetch libre-tegra_mesa https://github.com/external-mirrors/libre-tegra-mesa grate-26.2.3 \
-     2a7bf9cc5eb1b9ab07373c1814cd1320073af450; then
+     2a7bf9cc5eb1b9ab07373c1814cd1320073af450 https://github.com/ThatzOkay/libre-tegra-mesa; then
   series libre-tegra_mesa "$P"/mesa/00*.patch
   ours libre-tegra_mesa "$top"/build/mesa/grate-26.2.3-34.patch
 fi
@@ -81,6 +92,7 @@ if fetch Open-Surface-RT_fusee-tools https://github.com/Open-Surface-RT/fusee-to
   git -C "$S/Open-Surface-RT_fusee-tools" submodule -q update --init --depth 1
   [ "$(git -C "$S/Open-Surface-RT_fusee-tools/fusee-launcher-new" rev-parse HEAD)" = e3fbcbb2cc8d5d8ba52de2adfaf1c2fa97a5bc2f ] \
     || { echo "fusee-launcher-new: unexpected submodule commit"; exit 1; }
+  ours Open-Surface-RT_fusee-tools/fusee-launcher-new "$top"/build/fusee/fusee-launcher-prom21.patch
 fi
 
 # Smithay (Wayland compositor library) for rtshell (shell/, built with build/shell/build.sh): master at a

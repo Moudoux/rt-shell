@@ -1,13 +1,14 @@
 [Desktop Entry]
 # For the Surface: ~/.local/share/applications/chromium.desktop (the unpacked Debian Chromium has none),
 # so Chromium shows in rtshell's All apps and its window is matched to its tile. Uses the wrapper
-# ~/.local/bin/chromium (GPU flags).
+# ~/.local/bin/chromium (GPU flags). get-chromium.sh installs both and replaces @BIN@ with the absolute path:
+# ~/.local/bin is not in Arch's default PATH.
 Type=Application
 Name=Chromium
 GenericName=Web Browser
 Comment=Access the Internet
-Exec=chromium %U
-TryExec=chromium
+Exec=@BIN@/chromium %U
+TryExec=@BIN@/chromium
 Icon=internet-web-browser
 Terminal=false
 Categories=Network;WebBrowser;

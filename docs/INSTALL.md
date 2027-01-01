@@ -11,6 +11,9 @@ Times are from the author's 24-thread PC. Anything built for armv7h runs under q
   does not need Windows to be jailbroken.
 - A **USB A-to-A cable**. Short, plain USB 2.0 cables work best: a 1 m KVM cable caused enumeration errors
   (-71/-32), and a plain Nedis USB 2.0 cable on an AMD xHCI port worked.
+  On an AMD 600-series board, use a port on the CPU's own controller (bound to `xhci_hcd`), not the chipset's
+  (`xhci-pci-prom21`): on the chipset's ports APX enumeration was flaky and nvflash hung.
+  `ls -d /sys/bus/pci/drivers/xhci*/*/usb*` shows which driver each bus uses.
 - A **microSD card**, 16 GB or larger (the image is 8 GiB and grows to fill the card on first boot).
 - An **x86_64 Linux PC** with:
   - Docker, usable without sudo (your user in the `docker` group, or rootless Docker: see the kernel section of
@@ -100,9 +103,12 @@ sudo dd if=build/rootfs/out/surface-rt-arch.img of=/dev/disk/by-id/<your-card-re
 3. **Once per device:** `build/fusee/boot-apx.sh bct`. This reads your device's BCT with nvflash (read-only)
    into `build/fusee/surface-rt.bct`. That file is specific to your device: don't share it. Then hold Power
    ~10 s and enter APX again.
-4. **Every cold boot:** `build/fusee/boot-apx.sh boot`. It sends the iROM patch, then U-Boot, into RAM. U-Boot
+4. **Every cold boot and every reboot:** `build/fusee/boot-apx.sh boot`. It sends the iROM patch, then U-Boot, into RAM. U-Boot
    boots `extlinux.conf` from the microSD. "bootloader failed NvError 0x0" at the end is expected: U-Boot
    doesn't answer nvflash.
+
+`systemctl reboot` doesn't come back to Linux: U-Boot lives only in RAM, so the tablet starts Windows. To load a new
+kernel, power off and go through APX again. Sleep and wake are fine.
 
 In U-Boot, hold Volume Down for its boot menu (UMS, fastboot, RCM). **Never run `saveenv`**: U-Boot's
 environment lives on the eMMC.
@@ -193,8 +199,9 @@ sudo systemctl enable greetd      # `disable` goes back to the text login
 
 - **Bluetooth:** [BLUETOOTH.md](BLUETOOTH.md).
 - **Chromium on the GPU:** `build/chromium/get-chromium.sh` installs Debian's armhf Chromium in
-  `~/.local/opt/chromium` on the tablet. Copy `chromium-wrapper.sh` to `~/.local/bin/chromium` (executable) and
-  `chromium.desktop` to `~/.local/share/applications/`. See [GPU.md](GPU.md#browsers).
+  `~/.local/opt/chromium` on the tablet, with a launcher in All apps. First install the libraries the image lacks:
+  `sudo pacman -S --needed at-spi2-core dav1d libxcomposite libxdamage openjpeg2 gtk3`. See
+  [GPU.md](GPU.md#browsers).
 - **Firefox:** works in software WebRender. `build/apps/firefox-user.js` (copied to your profile as `user.js`)
   cuts processes, animations and telemetry.
 - **Wake over Wi-Fi:** [HARDWARE.md](HARDWARE.md#wake-over-wi-fi).

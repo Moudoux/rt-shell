@@ -1,0 +1,10 @@
+fusee-launcher: accept the AMD 600-series chipset's xHCI driver
+
+Newer kernels bind these controllers (Promontory 21) to xhci-pci-prom21, a thin wrapper around the same
+xhci code, so the exploit works through them too.
+
+--- a/usb_backend.py
++++ b/usb_backend.py
+@@ -119,1 +119,1 @@
+-    SUPPORTED_USB_CONTROLLERS = ['pci/drivers/xhci_hcd', 'platform/drivers/dwc_otg']
++    SUPPORTED_USB_CONTROLLERS = ['pci/drivers/xhci_hcd', 'pci/drivers/xhci-pci-prom21', 'platform/drivers/dwc_otg']

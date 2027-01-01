@@ -131,7 +131,8 @@ docs/                install guide, hardware status, GPU notes, Bluetooth, Plasm
 
 ## Known issues
 
-- **Tethered boot.** Every cold boot needs the PC, the cable and `build/fusee/boot-apx.sh`. Reboots and sleep don't.
+- **Tethered boot.** Every cold boot needs the PC, the cable and `build/fusee/boot-apx.sh`, and so does
+  every reboot: a reset drops U-Boot from RAM, and the tablet starts Windows. Waking from sleep doesn't.
   Untethered EFI boot is the main open project ([docs/ROADMAP.md](docs/ROADMAP.md)).
 - **After any normal power-off (Linux or Windows), APX mode doesn't enumerate on USB** until you hold Power for
   about 10 s. So: power off, hold Power ~10 s, then Volume Up + Power.
