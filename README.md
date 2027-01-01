@@ -37,7 +37,7 @@ A shell alone doesn't get a Surface RT to boot Linux, so this repository has the
 | **Desktop** | rtshell: shell, lock screen, login screen, on-screen keyboard, Settings |
 | **GPU** | Mesa's open-source grate driver, with fixes and draw batching from this project |
 | **System** | Arch Linux ARM (armv7h) on a microSD card, with a local pacman repo for the patched packages |
-| **Kernel** | libre-tegra 7.0.1 + [surface-rt-patches](https://github.com/ThatzOkay/surface-rt-patches) + this project's patches 0030-0042 |
+| **Kernel** | libre-tegra 7.0.1 + [surface-rt-patches](https://github.com/ThatzOkay/surface-rt-patches) + this project's patches 0030-0044 |
 | **Boot** | APX: Fusée Gelée over USB loads U-Boot into RAM. Windows on the eMMC and the SPI flash are never written. |
 
 > **Hobby project, works on the author's device.** It is not a polished distribution: you build everything from source.
@@ -76,7 +76,7 @@ A shell alone doesn't get a Surface RT to boot Linux, so this repository has the
 | Sleep | Works: about 2.2 % of the battery per hour. Wake by power button, lid or a Wi-Fi magic packet. |
 | CPU scaling, idle states, thermal, battery, sensors | Work |
 | microSD | UHS-I SDR104, ~84 MB/s |
-| Audio | Devices present, volume control works; listen test not done. Microphone: not working. HDMI: untested. Cameras: not enabled. |
+| Audio | Devices present, volume control works; listen test not done. Microphone: works for one tester with kernel build 15. HDMI: untested. Cameras: not enabled. |
 
 Full table: [docs/HARDWARE.md](docs/HARDWARE.md).
 
@@ -116,7 +116,7 @@ build/
   docker/            srt-cross image: Debian cross toolchain (kernel, U-Boot, payloads, image assembly)
   fusee/             setup.sh (payload + pyusb), boot-apx.sh (tethered APX boot), udev rule
   u-boot/            mainline U-Boot surface-rt_defconfig
-  kernel/            build.sh, config fragment, our kernel patches 0030-0042
+  kernel/            build.sh, config fragment, our kernel patches 0030-0044
   mesa/              mesa-grate PKGBUILD + our grate patch, built under qemu
   rootfs/            Arch Linux ARM SD image: customize.sh (in an armv7 container), overlay, assemble.sh
   repo/              local [surface] pacman repo: kernel, rtshell, annex and surface-rt-tools packages, safe updates
@@ -154,6 +154,8 @@ This builds directly on the work of others:
   [grate-driver](https://github.com/grate-driver) project before it
 - [Open Surface RT](https://github.com/Open-Surface-RT): fusee-tools, fusee-launcher, the wiki and the
   mainline U-Boot `surface-rt_defconfig` work
+- [Surface-RT-Nura](https://github.com/DaFr0n/Surface-RT-Nura): the WM8962 clock fixes and the ALSA UCM profile (MIT)
+- miibrito92: found where the microphone is wired and what powers it (patches 0043 and 0044)
 - Arch Linux ARM, KDE, Mesa, U-Boot and Linux upstream
 
 ## License

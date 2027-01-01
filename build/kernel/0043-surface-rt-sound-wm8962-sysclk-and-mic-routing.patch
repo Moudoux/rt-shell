@@ -1,0 +1,98 @@
+Surface RT sound: port the fixes Surface-RT-Nura tested on a device (github.com/DaFr0n/Surface-RT-Nura)
+
+- wm8962: restore SYSCLK_ENA after runtime resume (Nura 0105, adapted: this tree's
+  wm8962_runtime_resume() doesn't check regcache_sync()). Without it the codec loses SYSCLK after its
+  first runtime suspend: no playback or capture, "DC servo timed out".
+- wm8962: don't switch off a SYSCLK that DAPM enabled (Nura 0103, unchanged).
+- DT: route the internal digital mic through the "Int Mic" pin (gives the "Int Mic Switch" control the
+  UCM profile uses) and the headset mic on IN3R ("Mic Jack"), both biased by MICBIAS (Nura 0101's routes).
+
+From miibrito92, github.com/Moudoux/rt-shell/issues/1.
+
+--- a/sound/soc/codecs/wm8962.c
++++ b/sound/soc/codecs/wm8962.c
+@@ -2477,6 +2477,7 @@
+ 	int clocking2 = 0;
+ 	int clocking4 = 0;
+ 	int aif2 = 0;
++	bool sysclk_toggle;
+ 
+ 	if (!wm8962->sysclk_rate) {
+ 		dev_dbg(component->dev, "No SYSCLK configured\n");
+@@ -2509,8 +2510,17 @@
+ 	/* DSPCLK_DIV can be only generated correctly after enabling SYSCLK.
+ 	 * So we here provisionally enable it and then disable it afterward
+ 	 * if current bias_level hasn't reached SND_SOC_BIAS_ON.
++	 *
++	 * SYSCLK may already be enabled by DAPM before the bias level
++	 * reaches ON, for example when microphone detection forces the
++	 * "SYSCLK" supply on. Only toggle it if it is off, otherwise the
++	 * clock is switched off behind DAPM's back and stays off: the DC
++	 * servo times out and there is no playback or capture.
+ 	 */
+-	if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_ON)
++	sysclk_toggle = snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_ON &&
++			!(snd_soc_component_read(component, WM8962_CLOCKING2) &
++			  WM8962_SYSCLK_ENA);
++	if (sysclk_toggle)
+ 		snd_soc_component_update_bits(component, WM8962_CLOCKING2,
+ 				WM8962_SYSCLK_ENA_MASK, WM8962_SYSCLK_ENA);
+ 
+@@ -2524,7 +2534,7 @@
+ 	usleep_range(500, 1000);
+ 	dspclk = snd_soc_component_read(component, WM8962_CLOCKING1);
+ 
+-	if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_ON)
++	if (sysclk_toggle)
+ 		snd_soc_component_update_bits(component, WM8962_CLOCKING2,
+ 				WM8962_SYSCLK_ENA_MASK, 0);
+ 
+@@ -3913,6 +3923,7 @@
+ static int wm8962_runtime_resume(struct device *dev)
+ {
+ 	struct wm8962_priv *wm8962 = dev_get_drvdata(dev);
++	unsigned int clocking2 = 0;
+ 	int ret;
+ 
+ 	ret = clk_prepare_enable(wm8962->pdata.mclk);
+@@ -3930,6 +3941,15 @@
+ 
+ 	regcache_cache_only(wm8962->regmap, false);
+ 
++	/*
++	 * DAPM may have enabled SYSCLK while we were suspended, for example
++	 * when microphone detection forces the "SYSCLK" supply on. Clearing
++	 * SYSCLK_ENA below also clears it in the cache, so remember it and
++	 * turn SYSCLK back on once the registers are restored. Otherwise the
++	 * codec runs without SYSCLK while DAPM believes it is on.
++	 */
++	regmap_read(wm8962->regmap, WM8962_CLOCKING2, &clocking2);
++
+ 	wm8962_reset(wm8962);
+ 
+ 	regcache_mark_dirty(wm8962->regmap);
+@@ -3951,6 +3971,10 @@
+ 
+ 	regcache_sync(wm8962->regmap);
+ 
++	if (clocking2 & WM8962_SYSCLK_ENA)
++		regmap_update_bits(wm8962->regmap, WM8962_CLOCKING2,
++				   WM8962_SYSCLK_ENA, WM8962_SYSCLK_ENA);
++
+ 	regmap_update_bits(wm8962->regmap, WM8962_ANTI_POP,
+ 			   WM8962_STARTUP_BIAS_ENA | WM8962_VMID_BUF_ENA,
+ 			   WM8962_STARTUP_BIAS_ENA | WM8962_VMID_BUF_ENA);
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
+@@ -933,7 +933,10 @@
+ 			"Headphone Jack", "HPOUTL",
+ 			"Int Spk", "SPKOUTR",
+ 			"Int Spk", "SPKOUTL",
+-			"DMICDAT", "Digital Mic";
++			"DMICDAT", "Int Mic",
++			"Int Mic", "MICBIAS",
++			"IN3R", "Mic Jack",
++			"Mic Jack", "MICBIAS";
+ 
+ 		nvidia,i2s-controller = <&tegra_i2s1>;
+ 		nvidia,audio-codec = <&wm8962>;

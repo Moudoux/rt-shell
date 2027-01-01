@@ -4,7 +4,7 @@
 # Plasma stays installed: this package only adds a session; greetd/SDDM setup stays a separate, root step.
 pkgname=rtshell
 pkgver=0.1.0
-pkgrel=13
+pkgrel=14
 pkgdesc="Touch-first Wayland compositor and shell for the Surface RT (Tegra 3, grate)"
 arch=(armv7h)
 url="https://github.com/Moudoux/rt-shell"

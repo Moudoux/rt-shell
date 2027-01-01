@@ -17,9 +17,9 @@ jailbreak, Windows Boot Manager, then GRUB or the EFI stub).
 
 ## 2. Hardware still open
 
-- Audio: listen test (speakers, headphones, switching), the UCM profile, and the intermittent
+- Audio: listen test (speakers, headphones, switching with the UCM profile), and the intermittent
   `wm8962 ... ASoC error (-16)` at boot.
-- Microphone (WM8962 digital mic route, patches 0023/0024).
+- Microphone: levels of the internal one, and the headset microphone on IN3R (patches 0043/0044).
 - HDMI: hotplug, modes, a second output in rtshell, HDMI audio.
 - Wake over Wi-Fi: overnight drain (see [HARDWARE.md](HARDWARE.md#wake-over-wi-fi)). The power I2C bus wakes ~92 times/s at idle; the source is unknown.
 - Bluetooth sleep-configuration vendor commands (see [BLUETOOTH.md](BLUETOOTH.md)).

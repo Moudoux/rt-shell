@@ -20,8 +20,8 @@ Surface RT 32 GB in November and December 2026.
 | microSD | Works, UHS-I SDR104 (~84 MB/s) | Patch 0034: sdhci-tegra stops clocking the card between commands, so mainline's post-CMD11 DAT0 check never saw the card release DAT. Before the patch, cards fell back to 25 MB/s high speed. |
 | USB-A host | Works | |
 | Sensors (accel, gyro, magnetometer, light) | Enumerate over IIO | The accelerometer drives auto-rotation. The light sensor read 0 lux in one test. |
-| Speakers / headphones (WM8962) | Devices present | Listen test not done yet. An intermittent `wm8962 ... ASoC error (-16)` at boot (2 of 6 boots); the card still registers. |
-| Microphone | **Not working** | surface-rt-patches 0023/0024 are applied but unvalidated. |
+| Speakers / headphones (WM8962) | Devices present | surface-rt-tools installs an ALSA UCM profile with separate speaker and headphone devices. Listen test not done yet on the author's tablet. An intermittent `wm8962 ... ASoC error (-16)` at boot (2 of 6 boots); the card still registers. |
+| Microphone | Works for the reporter of [issue #1](https://github.com/Moudoux/rt-shell/issues/1) | Needs kernel build 15 (patches 0043 and 0044). The digital microphone is on the codec's GPIO2 (clock) and GPIO5 (data), and Tegra GPIO S3 powers it while recording. Before, its clock was on GPIO3, the codec's interrupt output: an interrupt storm that ended in "irq: nobody cared". The headset microphone (IN3R) has a route but is untested. Not yet tried on the author's tablet. |
 | HDMI | **Untested** | surface-rt-patches 0029 is applied. Upstream reports 1920x1080@60 working. |
 | Front camera | Not in this kernel | surface-rt-patches' camera series captures raw Bayer; a userspace debayer path is needed. |
 | Rear camera | Not working | Never answered in upstream tests. |

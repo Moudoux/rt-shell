@@ -43,13 +43,13 @@ docker build -t srt-cross build/docker
 ## 3. Kernel
 
 ```sh
-docker run --rm -e SRT_KBUILD=14 -v $PWD:/work srt-cross build/kernel/build.sh
+docker run --rm -e SRT_KBUILD=15 -v $PWD:/work srt-cross build/kernel/build.sh
 ```
 
-Output: `build/kernel/out/` (zImage, DTBs, `staging/lib/modules/7.0.1-surface-rt-14`). The config is
+Output: `build/kernel/out/` (zImage, DTBs, `staging/lib/modules/7.0.1-surface-rt-15`). The config is
 `grate_defconfig` + the tree's `kernel/configs/pmos.config` + `build/kernel/archlinux-surface-rt.config`.
 `SRT_KBUILD=<n>` gives each build its own release string and modules directory. Keep it equal to `pkgrel` in
-`build/repo/linux-surface-rt/PKGBUILD` (14 at the time of writing). Add `config` as the last argument to
+`build/repo/linux-surface-rt/PKGBUILD` (15 at the time of writing). Add `config` as the last argument to
 regenerate `.config`.
 
 ## 4. U-Boot and the APX boot tools

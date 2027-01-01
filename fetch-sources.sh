@@ -68,7 +68,7 @@ if fetch surface-rt-patches https://github.com/ThatzOkay/surface-rt-patches main
 fi
 P=$S/surface-rt-patches/patches
 
-# Kernel: libre-tegra v7.0.1-stable + surface-rt-patches 0001, 0002, 0023-0029 + ours 0030-0042
+# Kernel: libre-tegra v7.0.1-stable + surface-rt-patches 0001, 0002, 0023-0029 + ours 0030-0044
 if fetch libre-tegra_linux https://codeberg.org/libre-tegra/linux refs/tags/v7.0.1-stable \
      bfffc6d6656e87f3de3aa4c09d852849081ef088 https://github.com/external-mirrors/libre-tegra-linux; then
   series libre-tegra_linux "$P"/0001-*.patch "$P"/0002-*.patch "$P"/002[3-9]-*.patch

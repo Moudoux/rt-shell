@@ -128,7 +128,9 @@ pub enum TreeElement {
 /// holds a scanout-only buffer.
 pub fn has_scanout_only(window: &Window) -> bool {
     let Some(surface) = window.wl_surface() else { return false };
-    let WindowSurface::Wayland(_) = window.underlying_surface() else { return false };
+    if !matches!(window.underlying_surface(), WindowSurface::Wayland(_)) {
+        return false;
+    }
     let found = std::cell::Cell::new(false);
     with_surface_tree_downward(
         &surface,

@@ -1,0 +1,64 @@
+ARM: dts: tegra30: surface-rt: WM8962 IRQ on codec GPIO3, DMIC on GPIO2/GPIO5, mic power on Tegra S3
+
+Measured on a Surface RT (7.0.1-surface-rt-13), by setting the codec GPIO registers over I2C at run time while
+sampling Tegra GPIO W3 and recording with a 1 kHz tone played on the speakers:
+
+- Tegra W3 (the codec interrupt) follows codec GPIO3: with GPIO3 = DMICCLK (the previous gpio-cfg) W3 toggles at
+  the mic clock, which gave "irq 113: nobody cared" and a disabled IRQ on the first capture. With GPIO3 = IRQ
+  output (0x0003) W3 idles low, and inverting the IRQ (0x0403) drives it high. So GPIO3 is the IRQ output.
+- The internal mic records only with DMICCLK on GPIO2, DMICDAT on GPIO5 and Tegra GPIO S3 high (S3 is the AUDI
+  GpioIo resource in the Windows ACPI tables). S3 low: digital silence. S3 high: ambient -57 dBFS, the speaker
+  tone 36 dB above the background. Every other clock/data pair on GPIO2-6 records nothing.
+
+S3 is driven by the Tegra machine driver through the "Int Mic" widget (nvidia,int-mic-en-gpios).
+
+(From miibrito92, github.com/Moudoux/rt-shell/issues/1, measured on a Surface RT. Here only the comments on
+the two codec GPIOs without a register were changed.)
+
+--- a/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
++++ b/arch/arm/boot/dts/nvidia/tegra30-microsoft-surface-rt.dts
+@@ -309,21 +309,22 @@
+ 			SPKVDD2-supply = <&vdd_1v8_vio>;
+ 
+ 			/*
+-			 * The on-board digital microphone is wired to two of the
+-			 * codec's GPIO pins as clock and data. Which pins is not
+-			 * known (no schematic): GPIO2 as DMICCLK and GPIO4 as
+-			 * DMICDAT is the guess from the binding's example and the
+-			 * Wolfson reference design. The codec driver only enables
+-			 * its digital microphone input when it finds these two
+-			 * functions configured at probe.
++			 * gpio-cfg[i] is written to R(0x200 + i), the register of
++			 * codec GPIO(i + 1). Measured on a Surface RT:
++			 * - GPIO3 is wired to Tegra GPIO W3 (the interrupt below):
++			 *   it must be the IRQ output. As DMICCLK, as configured
++			 *   before, the mic clock reached W3 as an interrupt storm.
++			 * - The digital microphone clock is on GPIO2 and its data
++			 *   on GPIO5. The mic is powered by Tegra GPIO S3 (see
++			 *   nvidia,int-mic-en-gpios); it records nothing without it.
+ 			 */
+ 			gpio-cfg = <
+-				0x0000 /* 0: not a GPIO */
+-				0x0000 /* 1: default */
+-				0x0013 /* 2: DMICCLK */
+-				0x0000 /* 3: no register */
+-				0x8014 /* 4: DMICDAT (input) */
+-				0x0000 /* 5: default */
++				0x0000 /* GPIO1: no register */
++				0x0013 /* GPIO2: DMICCLK */
++				0x0003 /* GPIO3: IRQ output (to Tegra W3) */
++				0x0000 /* GPIO4: no register */
++				0x8014 /* GPIO5: DMICDAT (input) */
++				0x0000 /* GPIO6: default */
+ 			>;
+ 		};
+ 
+@@ -942,6 +943,8 @@
+ 		nvidia,audio-codec = <&wm8962>;
+ 
+ 		nvidia,hp-det-gpios = <&gpio TEGRA_GPIO(W, 2) GPIO_ACTIVE_LOW>;
++		/* power of the internal digital microphone (ACPI: AUDI GpioIo PS3) */
++		nvidia,int-mic-en-gpios = <&gpio TEGRA_GPIO(S, 3) GPIO_ACTIVE_HIGH>;
+ 
+ 		clocks = <&tegra_car TEGRA30_CLK_PLL_A>,
+ 			 <&tegra_car TEGRA30_CLK_PLL_A_OUT0>,

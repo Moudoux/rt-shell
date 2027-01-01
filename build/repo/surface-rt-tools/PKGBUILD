@@ -1,8 +1,9 @@
-# Surface RT update safety: pacman hooks for the local [surface] repo + surface-repo-add. Build: ../make-repo.sh
+# Surface RT update safety: pacman hooks for the local [surface] repo + surface-repo-add, and the ALSA UCM profile
+# (PipeWire's speaker, headphone and microphone devices). Build: ../make-repo.sh
 pkgname=surface-rt-tools
 pkgver=1
-pkgrel=4
-pkgdesc="Surface RT: pacman hooks guarding our patched packages, local repo helper, session defaults, Bluetooth UART attach"
+pkgrel=5
+pkgdesc="Surface RT: pacman hooks guarding our patched packages, local repo helper, session defaults, Bluetooth UART attach, audio profile"
 arch=(any)
 url="https://github.com/Moudoux/rt-shell"
 license=(MIT)
@@ -15,5 +16,10 @@ package() {
   install -Dm644 -t "$pkgdir/usr/lib/systemd/system" surface-rt-bluetooth.service
   install -Dm755 -t "$pkgdir/usr/bin" surface-repo-add
   install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" surface-rt-hold.hook surface-rt-ldd.hook surface-rt-keep.hook
+  install -Dm644 -t "$pkgdir/usr/share/alsa/ucm2/Tegra/wm8962" ucm2/*.conf
+  # ALSA looks a card up as conf.d/<driver>/<long name>.conf
+  install -d "$pkgdir/usr/share/alsa/ucm2/conf.d/tegra"
+  ln -s ../../Tegra/wm8962/Microsoft-Surface-RT.conf "$pkgdir/usr/share/alsa/ucm2/conf.d/tegra/Microsoft Surface RT WM8962.conf"
+  install -Dm644 ucm2/LICENSE "$pkgdir/usr/share/licenses/surface-rt-tools/LICENSE.ucm"
   install -Dm644 50-surface-rt.conf "$pkgdir/usr/lib/environment.d/50-surface-rt.conf"
 }
