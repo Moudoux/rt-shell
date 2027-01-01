@@ -11,13 +11,24 @@ use super::{BtRequest, Secret};
 
 pub const PATH: &str = "/org/rtshell/BluetoothAgent";
 
-pub async fn start() -> zbus::Result<Connection> {
-    let conn = Connection::system().await?;
-    let manager = zbus::Proxy::new(&conn, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await?;
+/// Longest wait for a reply: `Pair` is answered only after the user has (BlueZ gives up long before this).
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+pub async fn connect() -> zbus::Result<Connection> {
+    zbus::connection::Builder::system().method_timeout(TIMEOUT).build().await
+}
+
+/// Before every pairing: a restarted bluetoothd has forgotten the agent. Call it from the pairing's own future, not
+/// from the services loop, which a missing reply would hold up.
+pub async fn register(conn: &Connection) -> zbus::Result<()> {
+    let manager = zbus::Proxy::new(conn, "org.bluez", "/org/bluez", "org.bluez.AgentManager1").await?;
     let path = ObjectPath::from_static_str_unchecked(PATH);
-    manager.call::<_, _, ()>("RegisterAgent", &(path, "KeyboardDisplay")).await?;
-    info!("bluetooth: pairing agent registered");
-    Ok(conn)
+    match manager.call::<_, _, ()>("RegisterAgent", &(path, "KeyboardDisplay")).await {
+        Ok(()) => info!("bluetooth: pairing agent registered"),
+        Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.bluez.Error.AlreadyExists" => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
 }
 
 pub fn is_ours(msg: &Message) -> bool {

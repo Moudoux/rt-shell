@@ -1235,7 +1235,7 @@ impl Ctx {
                         return Ok(None);
                     }
                     if self.agent.is_none() {
-                        let conn = agent::start().await?;
+                        let conn = agent::connect().await?;
                         streams.push(
                             MessageStream::from(&conn)
                                 .filter_map(|m| futures_util::future::ready(m.ok().filter(agent::is_ours).map(Ev::Call)))
@@ -1248,6 +1248,7 @@ impl Ctx {
                     self.bt_pairing = Some(path.clone());
                     let fut = async move {
                         let res: zbus::Result<()> = async {
+                            agent::register(&conn).await?;
                             let dev = proxy(&conn, BLUEZ, path.as_str(), "org.bluez.Device1").await?;
                             dev.call::<_, _, ()>("Pair", &()).await?;
                             dev.set_property("Trusted", true).await?;
